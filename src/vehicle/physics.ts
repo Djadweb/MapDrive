@@ -15,6 +15,9 @@ export class VehiclePhysics {
   world: GroundPoint;
   headingDeg: number;
   speedMs = 0;
+  /** Substep-aligned ground distance (m), accumulated post-collision per
+   *  physics step. QA P2(a): drive probes compare this against haversine. */
+  odometerM = 0;
   steerVis = 0;
   onRoad = true;
   surfaceCap = TOP_SPEED;
@@ -97,6 +100,8 @@ export class VehiclePhysics {
     // wrap/clamp (08 section 4). Travel/teleport resets the frame instead.
 
     this.enforceMovement(prev, store);
+    const travelled = Math.hypot(this.world.x - prev.x, this.world.y - prev.y);
+    if (travelled < 50) this.odometerM += travelled;
   }
 
   private check(w: GroundPoint, store: OsmStore): { blocked: boolean; onRoad: boolean } {

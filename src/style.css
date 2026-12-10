@@ -34,9 +34,29 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
   background: #0c0f14; transition: opacity 0.4s ease;
 }
 #loading.done { opacity: 0; pointer-events: none; }
+#loading.error .load-sub { animation: none; color: #f2b8a0; }
 .load-card { text-align: center; }
 .load-title { font-size: 2rem; font-weight: 800; letter-spacing: 0.5px; }
 .load-sub { color: var(--muted); margin-top: 0.5rem; animation: pulse 1.2s ease-in-out infinite; }
+.load-retry {
+  margin-top: 1rem; padding: 0.55rem 1.4rem; border-radius: 999px;
+  border: 1px solid var(--panel-border); background: var(--panel);
+  color: var(--text); font: inherit; cursor: pointer;
+}
+
+/* ---------- Stream status banner (step 1b) ---------- */
+#streamStatus {
+  position: absolute; top: 4.2rem; left: 50%; transform: translateX(-50%);
+  z-index: 30; display: flex; align-items: center; gap: 0.6rem;
+  padding: 0.45rem 0.9rem; border-radius: 999px;
+  background: rgba(20, 24, 33, 0.92); border: 1px solid var(--panel-border);
+  color: var(--text); font-size: 0.85rem; box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+}
+#streamStatus[hidden] { display: none; }
+#btnStreamRetry {
+  padding: 0.25rem 0.8rem; border-radius: 999px; border: 1px solid var(--panel-border);
+  background: var(--panel); color: var(--text); font: inherit; cursor: pointer;
+}
 @keyframes pulse { 0%,100% { opacity: 0.55; } 50% { opacity: 1; } }
 
 /* ---------- Top bar / search ---------- */

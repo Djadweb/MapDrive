@@ -1,6 +1,10 @@
 import * as THREE from 'three';
 import { OsmStore, CELL_SIZE, type ChunkData } from '../map-data/osm';
-import { buildChunk } from './chunkBuilder';
+import { cellTileRange } from '../map-data/cellAssembly';
+import { TileService, tileKey as tileCacheKey, wrapTx } from '../map-data/tileService';
+import { buildChunkFromGeometry, facadeVariantCount } from './chunkBuilder';
+import { ChunkBuilderClient } from './chunkBuilderClient';
+import type { BuildCellResult } from './chunkBuildWorker';
 import { getGrassTexture } from './textures';
 import { PhotoWorld } from './PhotoWorld';
 import { ElevationSampler } from './elevation';
@@ -10,14 +14,54 @@ import type { QualitySettings } from '../settings';
 import type { GeoFrame, GroundPoint } from '../geo';
 import type { RenderMode } from '../config';
 
+/** QA-02 (step 1b pull-forward): WebGL feature-detect before renderer creation. */
+export function webGlAvailable(): boolean {
+  try {
+    const canvas = document.createElement('canvas');
+    const ctx = (canvas.getContext('webgl2') ?? canvas.getContext('webgl')) as WebGLRenderingContext | null;
+    if (!ctx) return false;
+    const lose = ctx.getExtension('WEBGL_lose_context');
+    lose?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface StreamStatus {
+  centreReady: boolean;
+  ready: number;
+  desired: number;
+  failed: { cellKey: string; reason: string }[];
+  retrying: boolean;
+}
+
+type CellStreamState = 'queued' | 'fetching' | 'building' | 'ready' | 'failed' | 'elevation-failed';
+
+interface CellStream {
+  key: string;
+  cx: number;
+  cy: number;
+  state: CellStreamState;
+  priority: number;
+  generation: number;
+  attempts: number;
+  nextRetryAt: number;
+  reason: string;
+  jobId: number | null;
+  result: BuildCellResult | null;
+  waiters: (() => void)[];
+}
+
 /**
  * Standalone Three.js world renderer. GAME mode streams OSM grid cells;
  * PHOTO mode (see PhotoWorld) swaps the visuals for Google 3D Tiles while
  * OSM streaming/physics continue unchanged. Streams OSM grid cells
- * (300 m) around the car: fetch (Overpass, 3 concurrent) → build → dispose
- * beyond range. A world-locked fallback grass plane covers any gap while
- * neighbours are still fetching. Scene origin is the current GeoFrame
- * anchor (ground 0,0; local true metres near origin); rebase on travel.
+ * (300 true m) around the car via the step-1b coordinator: TileService
+ * (byte-capped raw tiles) + DEM check → build worker → budgeted upload →
+ * dispose beyond range. A world-locked fallback grass plane covers any gap
+ * while neighbours are still fetching. Scene origin is the current
+ * GeoFrame anchor (ground 0,0); rebase on travel.
  */
 export class WorldRenderer {
   readonly store: OsmStore;
@@ -32,6 +76,15 @@ export class WorldRenderer {
   onPhotoReady: (() => void) | null = null;
   onPhotoError: ((message: string) => void) | null = null;
   onPhotoAttribution: ((text: string) => void) | null = null;
+  /** Stream failure/recovery publication for the status banner (08 3.6). */
+  onStreamStatus: ((s: StreamStatus) => void) | null = null;
+  readonly tileService: TileService;
+  private readonly chunkClient: ChunkBuilderClient;
+  private cellStreams = new Map<string, CellStream>();
+  private uploadQueue: BuildCellResult[] = [];
+  private activeStreamJobs = 0;
+  private lastStreamJson = '';
+  private lastCarCellKey = '';
   /** Optional local-solar-time override (0..24) for demos/tests (?hour=). */
   localHourOverride: number | null = null;
   /** 0 = full day, 1 = full night (for headlights etc.). */
@@ -49,15 +102,10 @@ export class WorldRenderer {
   private sunVec = new THREE.Vector3(0.45, 0.85, 0.3);
   private terrainY = 0;
   private terrainInit = false;
-  private elevRequested = new Set<string>();
   private lastCarWorld: GroundPoint | null = null;
   private lastCarElev: number | null = null;
   private lastElevCellKey = '';
   private chunkGroups = new Map<string, THREE.Group>();
-  private fetchQueue: { cx: number; cy: number }[] = [];
-  private queuedKeys = new Set<string>();
-  private activeFetches = 0;
-  private pendingBuild: ChunkData[] = [];
   private quality: QualitySettings;
   private bigGround: THREE.Mesh;
   private bigGroundTex: THREE.Texture;
@@ -68,10 +116,22 @@ export class WorldRenderer {
     private camera: THREE.PerspectiveCamera,
     frame: GeoFrame,
   ) {
+    if (!webGlAvailable()) {
+      const loadText = document.getElementById('loadText');
+      if (loadText) loadText.textContent = 'WebGL is not available in this browser — MapDrive needs WebGL to draw the 3D world.';
+      document.getElementById('loading')?.classList.add('error');
+      throw new Error('WebGL unavailable: MapDrive needs WebGL to draw the 3D world.');
+    }
     this.quality = quality;
     this.frame = frame;
     this.store = new OsmStore(frame);
     this.elevation.setFrame(frame);
+    this.elevation.setCacheMiB(quality.demCacheMiB);
+    this.tileService = new TileService(quality.tileCacheMiB, quality.fetchConcurrency);
+    this.chunkClient = new ChunkBuilderClient(
+      (r) => this.onCellBuilt(r),
+      (e) => this.onCellBuildError(e),
+    );
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.05;
@@ -222,6 +282,13 @@ export class WorldRenderer {
       for (const group of this.chunkGroups.values()) group.visible = true;
       this.scene.fog = this.gameFog;
       this.photo?.setEnabled(false);
+      // Cells streamed during PHOTO mode (store-only) upload now, budgeted.
+      for (const cs of this.cellStreams.values()) {
+        if (cs.state === 'ready' && cs.result && !this.chunkGroups.has(cs.key)
+          && !this.uploadQueue.some((q) => q.cellKey === cs.key)) {
+          this.uploadQueue.push(cs.result);
+        }
+      }
     };
     if (mode === 'game') {
       applyGameVisuals();
@@ -282,6 +349,8 @@ export class WorldRenderer {
   applyQuality(q: QualitySettings) {
     this.quality = q;
     this.gameFog.far = WorldRenderer.fogFarFor(q);
+    this.tileService.setLimits(q.tileCacheMiB, q.fetchConcurrency);
+    this.elevation.setCacheMiB(q.demCacheMiB);
     this.applyPixelRatio();
     this.renderer.shadowMap.enabled = q.shadows;
     this.sun.castShadow = q.shadows;
@@ -311,33 +380,226 @@ export class WorldRenderer {
     });
   }
 
-  private addChunk(data: ChunkData) {
-    // Stale-epoch results (assembled before a travel/rebase) never build.
-    if (data.frameEpoch !== undefined && data.frameEpoch !== this.frame.epoch) return;
-    const key = OsmStore.cellKey(data.cellX, data.cellY);
+  // ------------------------------------------------------------ stream coordinator (08 3.2/3.6)
+  private uploadNow(result: BuildCellResult) {
+    const key = result.cellKey;
     if (this.chunkGroups.has(key)) return;
-    const group = buildChunk(data, this.frame.anchorGround, this.quality.treeDensity, (w) => this.terrainHeightAt(w));
+    const group = buildChunkFromGeometry(result.geometry);
     group.visible = this.mode === 'game';
     this.chunkGroups.set(key, group);
     this.scene.add(group);
   }
 
-  /**
-   * Fetch DEM tiles for a cell first, then build its (terrain-following)
-   * chunk. Deduped via elevRequested; if elevation already loaded (e.g.
-   * mode was PHOTO during the first attempt) builds immediately.
-   */
-  private async buildWhenElevated(data: ChunkData): Promise<void> {
-    const key = OsmStore.cellKey(data.cellX, data.cellY);
-    if (this.chunkGroups.has(key)) return;
-    if (this.elevation.hasCell(data.cellX, data.cellY)) {
-      if (this.mode === 'game') this.addChunk(data);
+  private resolveWaiters(cs: CellStream) {
+    const waiters = cs.waiters;
+    cs.waiters = [];
+    for (const w of waiters) w();
+  }
+
+  private failCell(cs: CellStream, reason: string) {
+    cs.state = reason === 'elevation' ? 'elevation-failed' : 'failed';
+    cs.reason = reason;
+    cs.attempts++;
+    cs.jobId = null;
+    const backoff = Math.min(15000, 800 * Math.pow(2, Math.min(4, cs.attempts - 1)));
+    cs.nextRetryAt = performance.now() + backoff;
+    this.resolveWaiters(cs);
+    this.publishStream();
+  }
+
+  private pumpStream() {
+    const limit = Math.max(1, this.quality.fetchConcurrency);
+    if (this.activeStreamJobs >= limit) return;
+    const queued = [...this.cellStreams.values()]
+      .filter((cs) => cs.state === 'queued')
+      .sort((a, b) => a.priority - b.priority);
+    for (const cs of queued) {
+      if (this.activeStreamJobs >= limit) break;
+      if (cs.state !== 'queued') continue;
+      this.activeStreamJobs++;
+      void this.runCellJob(cs).finally(() => {
+        this.activeStreamJobs = Math.max(0, this.activeStreamJobs - 1);
+        this.pumpStream();
+      });
+    }
+  }
+
+  private updatePins() {
+    const pins = new Set<string>();
+    for (const cs of this.cellStreams.values()) {
+      if (cs.state === 'failed' || cs.state === 'elevation-failed') continue;
+      const range = cellTileRange(this.frame, cs.cx, cs.cy);
+      for (let tx = range.tx0; tx <= range.tx1; tx++) {
+        for (let ty = range.ty0; ty <= range.ty1; ty++) {
+          pins.add(tileCacheKey(range.z, wrapTx(tx, range.n), ty));
+        }
+      }
+    }
+    this.tileService.setPins(pins);
+  }
+
+  private async runCellJob(cs: CellStream) {
+    const generation = cs.generation;
+    const epoch = this.frame.epoch;
+    const alive = () => this.cellStreams.get(cs.key) === cs && cs.generation === generation && this.frame.epoch === epoch;
+    cs.state = 'fetching';
+    this.updatePins();
+    const range = cellTileRange(this.frame, cs.cx, cs.cy);
+    const { missing } = await this.tileService.ensureRange(range);
+    if (!alive()) return;
+    if (missing.length) {
+      this.failCell(cs, 'tile-data');
       return;
     }
-    if (this.elevRequested.has(key)) return;
-    this.elevRequested.add(key);
-    await this.elevation.ensureCell(data.cellX, data.cellY);
-    if (this.mode === 'game') this.addChunk(data);
+    const elevOk = await this.elevation.ensureCell(cs.cx, cs.cy);
+    if (!alive()) return;
+    if (!elevOk) {
+      this.failCell(cs, 'elevation');
+      return;
+    }
+    const bounds = {
+      x0: cs.cx * CELL_SIZE - 32,
+      x1: (cs.cx + 1) * CELL_SIZE + 32,
+      y0: cs.cy * CELL_SIZE - 32,
+      y1: (cs.cy + 1) * CELL_SIZE + 32,
+    };
+    const snap = this.elevation.snapshotForBounds(bounds);
+    if (!snap.complete) {
+      // No flat chunk is ever built on missing elevation (08 A5).
+      this.failCell(cs, 'elevation');
+      return;
+    }
+    if (!alive()) return;
+    cs.state = 'building';
+    cs.jobId = this.chunkClient.build({
+      epoch,
+      generation,
+      cellKey: cs.key,
+      cellX: cs.cx,
+      cellY: cs.cy,
+      frame: { anchorLng: this.frame.anchorLng, anchorLat: this.frame.anchorLat, epoch },
+      tiles: this.tileService.tilesForRange(range),
+      demTiles: snap.tiles,
+      demZoom: this.elevation.zoom,
+      treeDensity: this.quality.treeDensity,
+      facadeCount: facadeVariantCount(),
+    });
+    this.publishStream();
+  }
+
+  private onCellBuilt(result: BuildCellResult) {
+    const cs = this.cellStreams.get(result.cellKey);
+    if (!cs || cs.generation !== result.generation || result.epoch !== this.frame.epoch) return;
+    if (!this.store.ingestCell(result.cellData)) return;
+    cs.state = 'ready';
+    cs.result = result;
+    cs.jobId = null;
+    cs.reason = '';
+    if (this.mode === 'game') this.uploadQueue.push(result);
+    this.resolveWaiters(cs);
+    this.publishStream();
+  }
+
+  private onCellBuildError(err: { id: number; cellKey: string; kind: string; message: string }) {
+    const cs = this.cellStreams.get(err.cellKey);
+    if (!cs) return;
+    cs.jobId = null;
+    if (err.kind === 'decode') {
+      // Corrupt/undecodable tile bytes: drop the cell's tiles so the retry
+      // actually refetches instead of re-decoding the same payload.
+      const range = cellTileRange(this.frame, cs.cx, cs.cy);
+      for (let tx = range.tx0; tx <= range.tx1; tx++) {
+        for (let ty = range.ty0; ty <= range.ty1; ty++) {
+          this.tileService.invalidate(tileCacheKey(range.z, wrapTx(tx, range.n), ty));
+        }
+      }
+      this.failCell(cs, 'tile-data');
+      return;
+    }
+    if (err.kind === 'build' && cs.attempts < 2) {
+      cs.attempts++;
+      cs.state = 'queued';
+      this.pumpStream();
+      return;
+    }
+    this.failCell(cs, err.kind === 'worker' ? 'worker' : 'build');
+  }
+
+  /** Desired-cell scheduling around a point (centre-first by priority). */
+  private scheduleDesired(w: GroundPoint, radiusCells: number) {
+    for (const c of this.cellsAround(w, radiusCells)) {
+      const key = OsmStore.cellKey(c.cx, c.cy);
+      const existing = this.cellStreams.get(key);
+      if (existing) {
+        existing.priority = Math.min(existing.priority, c.d);
+        continue;
+      }
+      this.cellStreams.set(key, {
+        key, cx: c.cx, cy: c.cy, state: 'queued', priority: c.d,
+        generation: 0, attempts: 0, nextRetryAt: 0, reason: '', jobId: null, result: null, waiters: [],
+      });
+    }
+    this.updatePins();
+    this.pumpStream();
+    this.publishStream();
+  }
+
+  /** Manual/auto retry: reset failed cel
+ls and reschedule (Retry button + online event). */
+  retryFailed() {
+    this.tileService.clearFailures();
+    for (const cs of this.cellStreams.values()) {
+      if (cs.state === 'failed' || cs.state === 'elevation-failed') {
+        cs.state = 'queued';
+        cs.attempts = 0;
+        cs.nextRetryAt = 0;
+        cs.generation++;
+      }
+    }
+    this.updatePins();
+    this.pumpStream();
+    this.publishStream();
+  }
+
+  streamStatus(): StreamStatus {
+    let ready = 0;
+    const failed: { cellKey: string; reason: string }[] = [];
+    let retrying = false;
+    for (const cs of this.cellStreams.values()) {
+      if (cs.state === 'ready') ready++;
+      if (cs.state === 'failed' || cs.state === 'elevation-failed') failed.push({ cellKey: cs.key, reason: cs.reason || cs.state });
+      if (cs.state === 'fetching' || cs.state === 'building') retrying = true;
+    }
+    const centreKey = this.lastCarCellKey;
+    const centre = centreKey ? this.cellStreams.get(centreKey) : undefined;
+    return {
+      centreReady: !!centre && centre.state === 'ready',
+      ready,
+      desired: this.cellStreams.size,
+      failed,
+      retrying,
+    };
+  }
+
+  /** Debug/probe snapshot (08 section 3.6 stream fields). */
+  streamInfo() {
+    const s = this.streamStatus();
+    return {
+      ready: s.ready,
+      desired: s.desired,
+      failed: s.failed.map((f) => f.cellKey),
+      tileCacheBytes: this.tileService.cacheBytes,
+      demCacheBytes: this.elevation.cacheBytes,
+      worker: this.chunkClient.stats(),
+    };
+  }
+
+  private publishStream() {
+    const s = this.streamStatus();
+    const json = JSON.stringify(s);
+    if (json === this.lastStreamJson) return;
+    this.lastStreamJson = json;
+    this.onStreamStatus?.(s);
   }
 
   private ensureAgents() {
@@ -416,38 +678,27 @@ export class WorldRenderer {
     return out.sort((a, b) => a.d - b.d);
   }
 
-  private pump() {
-    while (this.activeFetches < 2) {
-      const item = this.fetchQueue.shift();
-      if (!item) return;
-      this.activeFetches++;
-      const key = OsmStore.cellKey(item.cx, item.cy);
-      this.queuedKeys.delete(key);
-      void this.store.fetchCell(item.cx, item.cy).then((data) => {
-        this.activeFetches--;
-        // In PHOTO mode the cell data still lands in the OsmStore (physics,
-        // road-lock, minimap) but no GAME chunk mesh is built.
-        if (data && this.mode === 'game') void this.buildWhenElevated(data);
-        this.pump();
-      });
-    }
-  }
-
-  /** Fetch + build cells around a point, centre first (used on boot/travel). */
+  /**
+   * Schedule cells around a point and await the CENTRE cell (boot/travel).
+   * Neighbours stream in the background via the coordinator. Resolves on
+   * centre ready OR failed (failure surfaces via StreamStatus, 08 3.6).
+   */
   async ensureArea(w: GroundPoint, radiusCells = 1): Promise<void> {
-    const cells = this.cellsAround(w, radiusCells);
-    // centre cell awaited; the rest fetch in parallel batches of 3
-    const first = cells[0];
-    if (first) {
-      const data = await this.store.fetchCell(first.cx, first.cy);
-      if (data && this.mode === 'game') await this.buildWhenElevated(data);
+    this.scheduleDesired(w, radiusCells);
+    const { cx, cy } = OsmStore.cellOf(w);
+    const key = OsmStore.cellKey(cx, cy);
+    this.lastCarCellKey = key;
+    const cs = this.cellStreams.get(key);
+    if (!cs) return;
+    if (cs.state !== 'ready' && cs.state !== 'failed' && cs.state !== 'elevation-failed') {
+      await new Promise<void>((resolve) => cs.waiters.push(resolve));
     }
-    const rest = cells.slice(1);
-    for (let i = 0; i < rest.length; i += 3) {
-      const batch = rest.slice(i, i + 3);
-      const results = await Promise.all(batch.map((c) => this.store.fetchCell(c.cx, c.cy)));
-      await Promise.all(results.map((data) => (data && this.mode === 'game' ? this.buildWhenElevated(data) : Promise.resolve())));
+    // Centre upload immediately (boot path bypasses the per-frame budget).
+    if (cs.state === 'ready' && cs.result && this.mode === 'game') {
+      this.uploadQueue = this.uploadQueue.filter((r) => r.cellKey !== key);
+      this.uploadNow(cs.result);
     }
+    this.publishStream();
   }
 
   /**
@@ -459,16 +710,20 @@ export class WorldRenderer {
     this.frame = frame;
     this.store.setFrame(frame);
     this.elevation.setFrame(frame);
+    this.chunkClient.reset();
+    for (const cs of this.cellStreams.values()) this.resolveWaiters(cs);
+    this.cellStreams.clear();
+    this.uploadQueue = [];
+    this.tileService.setPins([]);
+    this.tileService.clearFailures();
+    this.lastStreamJson = '';
     for (const group of this.chunkGroups.values()) {
       this.scene.remove(group);
       this.disposeGroup(group);
     }
     this.chunkGroups.clear();
-    this.pendingBuild = [];
-    this.fetchQueue = [];
-    this.queuedKeys.clear();
-    this.elevRequested.clear();
     this.lastElevCellKey = '';
+    this.lastCarCellKey = '';
     this.lastCarWorld = null;
     const h = this.elevation.heightAt(frame.anchorGround);
     if (h !== null) {
@@ -484,45 +739,49 @@ export class WorldRenderer {
     const { cx, cy } = OsmStore.cellOf(carWorld);
     const r = this.quality.chunkRadiusCells;
 
-    for (const c of this.cellsAround(carWorld, r)) {
-      const key = OsmStore.cellKey(c.cx, c.cy);
-      if (this.chunkGroups.has(key)) continue;
-      const cached = this.store.getCell(c.cx, c.cy);
-      if (cached) {
-        if (this.mode === 'game') void this.buildWhenElevated(cached);
-        continue;
-      }
-      if (!this.store.hasCell(c.cx, c.cy) && !this.queuedKeys.has(key)) {
-        this.queuedKeys.add(key);
-        this.fetchQueue.push({ cx: c.cx, cy: c.cy });
+    this.lastCarCellKey = OsmStore.cellKey(cx, cy);
+    this.scheduleDesired(carWorld, r);
+
+    // Auto-retry due failed cells (manual Retry resets attempts, 08 3.6).
+    const now = performance.now();
+    for (const cs of this.cellStreams.values()) {
+      if ((cs.state === 'failed' || cs.state === 'elevation-failed') && cs.attempts < 5 && now >= cs.nextRetryAt) {
+        cs.state = 'queued';
+        cs.generation++;
       }
     }
-    this.pump();
+    this.pumpStream();
 
-    for (let n = 0; n < 2; n++) {
-      const next = this.pendingBuild.shift();
+    // Budgeted uploads: ≤2 groups/frame desktop, ≤1 on low (08 §5).
+    const budget = this.quality.level === 'low' ? 1 : 2;
+    for (let n = 0; n < budget; n++) {
+      const next = this.uploadQueue.shift();
       if (!next) break;
-      this.addChunk(next);
+      const cs = this.cellStreams.get(next.cellKey);
+      if (cs && cs.state === 'ready' && cs.generation === next.generation) this.uploadNow(next);
     }
 
-    const evicted = this.store.evictOutside(cx, cy, r);
-    for (const key of evicted) {
-      const group = this.chunkGroups.get(key);
-      this.elevRequested.delete(key);
-      if (group) {
-        this.scene.remove(group);
-        this.disposeGroup(group);
-        this.chunkGroups.delete(key);
+    // Unload beyond radius+1: cancel work, dispose meshes, drop index cells.
+    let unloaded = false;
+    for (const [key, cs] of [...this.cellStreams]) {
+      if (Math.abs(cs.cx - cx) > r + 1 || Math.abs(cs.cy - cy) > r + 1) {
+        if (cs.jobId !== null) this.chunkClient.cancel([cs.jobId]);
+        cs.generation++;
+        this.resolveWaiters(cs);
+        this.cellStreams.delete(key);
+        this.store.removeCell(key);
+        const group = this.chunkGroups.get(key);
+        if (group) {
+          this.scene.remove(group);
+          this.disposeGroup(group);
+          this.chunkGroups.delete(key);
+        }
+        unloaded = true;
       }
     }
-    for (const [key, group] of this.chunkGroups) {
-      const [gx, gy] = key.split(',').map(Number);
-      if (Math.abs(gx - cx) > r + 1 || Math.abs(gy - cy) > r + 1) {
-        this.scene.remove(group);
-        this.disposeGroup(group);
-        this.chunkGroups.delete(key);
-        this.elevRequested.delete(key);
-      }
+    if (unloaded) {
+      this.updatePins();
+      this.publishStream();
     }
 
     // Terrain height under the car (GAME): smooth toward DEM height; also

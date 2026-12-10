@@ -1,8 +1,10 @@
-import 'maplibre-gl/dist/maplibre-gl.css';
 import './style.css';
-import * as maplibregl from 'maplibre-gl';
+// Step 1b bundle guard (08 task 8): MapLibre is imported lazily, only when
+// the map picker first opens — it must not sit in the eager boot chunk.
+// The worker URL is a plain asset string (no JS cost beyond the URL).
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
-maplibregl.setWorkerUrl(workerUrl);
+type MapLibreModule = typeof import('maplibre-gl');
+let maplibregl: MapLibreModule | null = null;
 import { CARS, PAINT_COLORS, PRESET_CITIES, STYLE_URL, DEFAULT_POSITION, resolveGoogleMapsApiKey, type CarDef, type RenderMode } from './config';
 import { GeoFrame, normalizeHeading, normalizeLng, type GroundPoint } from './geo';
 import { Input } from './input';
@@ -11,8 +13,10 @@ import { searchPlaces, type Place } from './search';
 import { VehiclePhysics } from './vehicle/physics';
 import { CarModel } from './vehicle/CarModel';
 import { CameraController, CAM_MODES } from './camera/CameraController';
-import { WorldRenderer } from './world/WorldRenderer';
+import { WorldRenderer, webGlAvailable } from './world/WorldRenderer';
+import type { StreamStatus } from './world/WorldRenderer';
 import { Minimap } from './ui/Minimap';
+import { OsmStore } from './map-data/osm';
 import { loadQuality, saveQuality, qualitySettings, type QualityLevel } from './settings';
 
 // ---------------------------------------------------------------- state
@@ -67,6 +71,16 @@ let paint: string | null = (params.get('paint') ?? localStorage.getItem('md_pain
 
 /** GAME (procedural OSM Three.js city) vs PHOTO (Google 3D Tiles visuals). */
 const photoKey = resolveGoogleMapsApiKey(params);
+// E1 (08 task 8): strip a transient ?googleKey= from the address bar right
+// after reading it, so the key never lingers in history/screenshares.
+if (params.has('googleKey')) {
+  params.delete('googleKey');
+  try {
+    const u = new URL(location.href);
+    u.searchParams.delete('googleKey');
+    history.replaceState(null, '', `${u.pathname}${u.search}${u.hash}`);
+  } catch { /* file:// etc */ }
+}
 function initialRenderMode(): RenderMode {
   const m = params.get('mode');
   if (m === 'photo' || m === 'game') return m;
@@ -119,6 +133,13 @@ const camController = new CameraController(1);
   if (savedCam && (CAM_MODES as string[]).includes(savedCam)) camController.mode = savedCam as typeof camController.mode;
   const camParam = params.get('cam');
   if (camParam && (CAM_MODES as string[]).includes(camParam)) camController.mode = camParam as typeof camController.mode;
+}
+// QA-02 (step 1b pull-forward): feature-detect WebGL BEFORE creating the
+// renderer; show the loading-card error state instead of a black screen.
+if (!webGlAvailable()) {
+  loadingEl.classList.add('error');
+  loadText.textContent = 'WebGL is not available in this browser — MapDrive needs WebGL to draw the 3D world.';
+  throw new Error('WebGL unavailable: MapDrive needs WebGL to draw the 3D world.');
 }
 const world = new WorldRenderer(gameEl, quality, camController.camera, frame);
 const store = world.store;
@@ -209,7 +230,52 @@ function finishLoading() {
   loadingEl.classList.add('done');
   window.setTimeout(() => loadingEl.remove(), 600);
 }
-window.setTimeout(finishLoading, 15000);
+function showLoadError(message: string) {
+  if (loadingDone) return;
+  loadingEl.classList.add('error');
+  loadText.textContent = message;
+  ($('btnLoadRetry') as HTMLButtonElement).hidden = false;
+}
+// Replaces the old blind 15 s removal (08 section 3.6): if the centre cell
+// still is not ready, surface the error + Retry instead of dropping the card.
+window.setTimeout(() => {
+  if (!loadingDone && !world.streamStatus().centreReady) {
+    showLoadError('Map data is taking a long time to load — check your connection, then retry.');
+  }
+}, 15000);
+
+const streamBanner = $('streamStatus');
+const streamText = $('streamText');
+world.onStreamStatus = (s: StreamStatus) => {
+  if (s.failed.length) {
+    streamText.textContent = `Map data incomplete (${s.failed[0].reason})`;
+    streamBanner.hidden = false;
+  } else if (s.retrying && loadingDone) {
+    streamText.textContent = 'Some streets are still loading — retrying…';
+    streamBanner.hidden = false;
+  } else {
+    streamBanner.hidden = true;
+  }
+  if (!loadingDone) {
+    if (s.centreReady) {
+      finishLoading();
+    } else {
+      const c = OsmStore.cellOf(physics.world);
+      const centreKey = `${c.cx},${c.cy}`;
+      if (s.failed.some((f) => f.cellKey === centreKey)) {
+        showLoadError('Could not load map data for this starting area — check your connection, then retry.');
+      }
+    }
+  }
+};
+$('btnStreamRetry').addEventListener('click', () => world.retryFailed());
+$('btnLoadRetry').addEventListener('click', () => {
+  loadingEl.classList.remove('error');
+  ($('btnLoadRetry') as HTMLButtonElement).hidden = true;
+  loadText.textContent = 'Loading the world…';
+  world.retryFailed();
+});
+window.addEventListener('online', () => world.retryFailed());
 
 function snapNow(alignHeading: boolean) {
   const { lng, lat } = currentLngLat();
@@ -231,7 +297,7 @@ void (async () => {
   await Promise.allSettled([carReady, areaReady]);
   snapNow(false);
   camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, frame);
-  finishLoading();
+  if (world.streamStatus().centreReady) finishLoading();
   void world.ensureArea(physics.world, quality.chunkRadiusCells);
 })();
 
@@ -321,13 +387,13 @@ function presetTravel(p: { name: string; lng: number; lat: number }) {
 }
 
 // ---------------------------------------------------------------- map picker
-let pickerMap: maplibregl.Map | null = null;
-let pickerMarker: maplibregl.Marker | null = null;
+let pickerMap: InstanceType<MapLibreModule['Map']> | null = null;
+let pickerMarker: InstanceType<MapLibreModule['Marker']> | null = null;
 let pickerSel: { lng: number; lat: number } | null = null;
 
 async function setPickerSelection(lng: number, lat: number) {
   pickerSel = { lng, lat };
-  if (!pickerMap) return;
+  if (!pickerMap || !maplibregl) return;
   if (!pickerMarker) {
     pickerMarker = new maplibregl.Marker({ color: '#3fa9f5' }).setLngLat([lng, lat]).addTo(pickerMap);
   } else {
@@ -353,10 +419,19 @@ async function setPickerSelection(lng: number, lat: number) {
   }
 }
 
-function openMapPicker() {
+async function openMapPicker() {
   openModal('mapModal');
   const ll = currentLngLat();
   if (!pickerMap) {
+    // Lazy load (08 task 8): MapLibre JS+CSS (~0.8 MB) only on first open.
+    if (!maplibregl) {
+      const [gl] = await Promise.all([
+        import('maplibre-gl'),
+        import('maplibre-gl/dist/maplibre-gl.css'),
+      ]);
+      gl.setWorkerUrl(workerUrl);
+      maplibregl = gl;
+    }
     pickerMap = new maplibregl.Map({
       container: 'pickerMap',
       style: STYLE_URL,
@@ -790,6 +865,8 @@ interface MapDriveDebug {
     fps: Math.round(fps),
     lngLat: currentLngLat(),
     kmh: Math.round(Math.abs(physics.speedMs) * 3.6),
+    odomM: Math.round(physics.odometerM * 100) / 100,
+    stream: world.streamInfo(),
   }),
   map: null,
 };

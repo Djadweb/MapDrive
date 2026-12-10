@@ -11,6 +11,8 @@ export interface MvtFeature {
 
 export interface MvtTile {
   extent: number;
+  /** Per-layer extent (08 A6): layers may differ; `extent` is the last-seen fallback. */
+  layerExtents: Map<string, number>;
   layers: Map<string, MvtFeature[]>;
 }
 
@@ -190,6 +192,7 @@ function readLayer(buf: Uint8Array): { name: string; extent: number; features: M
 export function decodeMvt(buf: Uint8Array): MvtTile {
   const r = new Reader(buf);
   const layers = new Map<string, MvtFeature[]>();
+  const layerExtents = new Map<string, number>();
   let extent = 4096;
   while (r.pos < buf.length) {
     const tag = r.varint();
@@ -198,8 +201,9 @@ export function decodeMvt(buf: Uint8Array): MvtTile {
     if (field === 3 && wire === 2) {
       const layer = readLayer(r.bytes());
       layers.set(layer.name, layer.features);
+      layerExtents.set(layer.name, layer.extent);
       extent = layer.extent;
     } else r.skip(wire);
   }
-  return { extent, layers };
+  return { extent, layerExtents, layers };
 }
