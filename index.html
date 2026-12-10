@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>MapDrive — drive anywhere on Earth</title>
+    <meta name="description" content="Drive a realistic car over the real streets of any place on Earth." />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🚗</text></svg>" />
+  </head>
+  <body>
+    <div id="app">
+      <div id="game" aria-label="3D driving view"></div>
+
+      <div id="loading" role="status">
+        <div class="load-card">
+          <div class="load-title">🚗 MapDrive</div>
+          <div class="load-sub" id="loadText">Loading the world…</div>
+        </div>
+      </div>
+
+      <!-- Top bar -->
+      <header id="topbar">
+        <div id="searchWrap">
+          <form id="searchForm" autocomplete="off">
+            <span class="search-icon" aria-hidden="true">🔍</span>
+            <input id="searchInput" type="text" placeholder="Search any place on Earth…" aria-label="Search for a place" enterkeyhint="search" />
+            <button id="searchClear" type="button" aria-label="Clear search" hidden>×</button>
+          </form>
+          <ul id="searchResults" role="listbox" aria-label="Search results"></ul>
+          <div id="searchStatus" class="search-status" hidden></div>
+        </div>
+
+        <nav id="toolbar" aria-label="Game tools">
+          <button id="btnLocate" class="tool-btn" title="Drive to my location" aria-label="Drive to my location">📍</button>
+          <button id="btnMapPicker" class="tool-btn" title="Open map — click anywhere to drive there" aria-label="Open map picker">🗺️</button>
+          <button id="btnPhotoMode" class="tool-btn" title="Photo mode — real Google 3D Tiles (needs a Google Maps API key)" aria-label="Toggle photo mode" aria-pressed="false">📷</button>
+          <button id="btnRoadLock" class="tool-btn" title="Stay on roads only" aria-label="Toggle road lock" aria-pressed="true">🛣️</button>
+          <button id="btnGarage" class="tool-btn" title="Choose car" aria-label="Choose car">🚙</button>
+          <button id="btnCamera" class="tool-btn" title="Camera mode (C)" aria-label="Camera mode">🎥</button>
+          <button id="btnSound" class="tool-btn" title="Sound on/off" aria-label="Toggle sound">🔊</button>
+          <button id="btnHelp" class="tool-btn" title="Help (H)" aria-label="Help">❓</button>
+          <button id="btnCredits" class="tool-btn" title="Credits" aria-label="Credits">ℹ️</button>
+        </nav>
+      </header>
+
+      <!-- Preset cities -->
+      <div id="presets" aria-label="Preset cities"></div>
+
+      <!-- Speedometer -->
+      <div id="speedo" aria-live="off">
+        <div id="speedValue">0</div>
+        <div class="speed-unit">km/h</div>
+        <div id="gearValue">N</div>
+        <div id="surfaceValue" class="surface">road</div>
+        <div id="fpsValue">-- FPS</div>
+      </div>
+
+      <!-- Minimap (rotating, roads + buildings from OSM; POI lives here only) -->
+      <div id="minimapWrap">
+        <canvas id="minimap" width="368" height="368"></canvas>
+      </div>
+
+      <!-- Title chip -->
+      <div id="placeChip" title="Current location">📍 Paris, France</div>
+
+      <!-- Google attribution (PHOTO mode only, required by Google) -->
+      <div id="photoAttribution" hidden></div>
+
+      <!-- Touch controls -->
+      <div id="touchControls" aria-hidden="false">
+        <div class="touch-left">
+          <button id="tcLeft" class="touch-btn" aria-label="Steer left">◀</button>
+          <button id="tcRight" class="touch-btn" aria-label="Steer right">▶</button>
+        </div>
+        <div class="touch-right">
+          <button id="tcHand" class="touch-btn small" aria-label="Handbrake">🅱</button>
+          <button id="tcBrake" class="touch-btn brake" aria-label="Brake">■</button>
+          <button id="tcGas" class="touch-btn gas" aria-label="Accelerate">▲</button>
+        </div>
+      </div>
+
+      <!-- Garage modal -->
+      <div id="garageModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="garageTitle">
+        <div class="modal-card">
+          <div class="modal-head">
+            <h2 id="garageTitle">Choose your car</h2>
+            <button class="modal-close" data-close aria-label="Close">×</button>
+          </div>
+          <div id="carList"></div>
+          <h3 class="modal-sub">Paint colour</h3>
+          <div id="paintRow"></div>
+        </div>
+      </div>
+
+      <!-- Help modal -->
+      <div id="helpModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+        <div class="modal-card">
+          <div class="modal-head">
+            <h2 id="helpTitle">How to drive</h2>
+            <button class="modal-close" data-close aria-label="Close">×</button>
+          </div>
+          <ul class="help-list">
+            <li><b>W / ↑</b> accelerate · <b>S / ↓</b> brake &amp; reverse</li>
+            <li><b>A / ←</b> and <b>D / →</b> steer · <b>Space</b> handbrake</li>
+            <li><b>C</b> camera mode · <b>H</b> help · <b>Esc</b> close panels</li>
+            <li>Search any place on Earth, or tap a preset city — you'll fly there and keep driving.</li>
+            <li><b>📷 Photo mode</b> (or press <b>P</b>): stream the real streets from Google Photorealistic 3D Tiles over the same roads/physics. It needs a Google Maps Platform API key with billing + a domain restriction, set as <code>VITE_GOOGLE_MAPS_API_KEY</code> in <code>.env.local</code> before building (see <code>.env.example</code>) — never commit the key. Without a key (or where tiles fail to load) the game stays in GAME mode.</li>
+            <li>The camera always follows your car — scroll to adjust the chase distance.</li>
+            <li>On mobile: use the on-screen pedals and steering buttons.</li>
+            <li>Roads are fast, parks slow you down. Have fun exploring!</li>
+          </ul>
+          <label class="quality-row">Graphics quality
+            <select id="qualitySel" aria-label="Graphics quality">
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <!-- Credits modal -->
+      <div id="creditsModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="creditsTitle">
+        <div class="modal-card">
+          <div class="modal-head">
+            <h2 id="creditsTitle">Credits</h2>
+            <button class="modal-close" data-close aria-label="Close">×</button>
+          </div>
+          <div class="credits-body">
+            <h3>Cars (CC BY 4.0)</h3>
+            <p>"Executive Sedan" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0</p>
+            <p>"Sport Sedan" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0</p>
+            <p>"Mid-Engine Supercar" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0</p>
+            <h3>Photo mode (optional)</h3>
+            <p>Real-world 3D imagery streamed from Google Photorealistic 3D Tiles (Google Maps Platform) — shown only in PHOTO mode, streamed in-memory and never stored or extracted. Imagery © Google and its data providers; the live attribution line appears at the bottom of the screen in Photo mode.</p>
+            <h3>Map data & textures</h3>
+            <p>World geometry (roads, buildings, trees, lamps) built from OpenStreetMap data © OpenStreetMap contributors (ODbL), fetched via the Overpass API. Road asphalt texture: Poly Haven "asphalt_01" (CC0).</p>
+            <h3>3D</h3>
+            <p>Cars rendered with Three.js. Car models recoloured in-game from their original paint.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Map picker modal -->
+      <div id="mapModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="mapTitle">
+        <div class="modal-card map-card">
+          <div class="modal-head">
+            <h2 id="mapTitle">Choose where to drive</h2>
+            <button class="modal-close" data-close aria-label="Close">×</button>
+          </div>
+          <div id="pickerMap"></div>
+          <div class="map-foot">
+            <span id="pickerLabel" class="picker-label">Click anywhere on the map…</span>
+            <button id="btnDriveHere" class="drive-btn" disabled>Drive here</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="toast" role="status" hidden></div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

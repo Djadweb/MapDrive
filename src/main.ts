@@ -1,0 +1,792 @@
+import 'maplibre-gl/dist/maplibre-gl.css';
+import './style.css';
+import * as maplibregl from 'maplibre-gl';
+import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
+maplibregl.setWorkerUrl(workerUrl);
+import { CARS, PAINT_COLORS, PRESET_CITIES, STYLE_URL, DEFAULT_POSITION, resolveGoogleMapsApiKey, type CarDef, type RenderMode } from './config';
+import { lngLatToWorld, worldToLngLat, normalizeHeading, normalizeLng, type WorldPoint } from './geo';
+import { Input } from './input';
+import { EngineAudio } from './audio';
+import { searchPlaces, type Place } from './search';
+import { VehiclePhysics } from './vehicle/physics';
+import { CarModel } from './vehicle/CarModel';
+import { CameraController, CAM_MODES } from './camera/CameraController';
+import { WorldRenderer } from './world/WorldRenderer';
+import { Minimap } from './ui/Minimap';
+import { loadQuality, saveQuality, qualitySettings, type QualityLevel } from './settings';
+
+// ---------------------------------------------------------------- state
+const params = new URLSearchParams(location.search);
+
+function parseHash(): { lng: number; lat: number; zoom: number } | null {
+  const m = location.hash.replace('#', '').split(',');
+  if (m.length < 2) return null;
+  const lat = parseFloat(m[0]);
+  const lng = parseFloat(m[1]);
+  const zoom = m[2] ? parseFloat(m[2]) : 17;
+  if (Number.isNaN(lat) || Number.isNaN(lng)) return null;
+  return { lng, lat, zoom };
+}
+
+function initialPosition() {
+  const pLat = params.get('lat');
+  const pLng = params.get('lng');
+  if (pLat && pLng) {
+    return {
+      lng: parseFloat(pLng),
+      lat: parseFloat(pLat),
+      zoom: parseFloat(params.get('zoom') ?? '17'),
+      heading: parseFloat(params.get('heading') ?? '0'),
+    };
+  }
+  const hash = parseHash();
+  if (hash) return { ...hash, heading: 0 };
+  try {
+    const saved = JSON.parse(localStorage.getItem('md_pos') ?? 'null') as {
+      lng: number; lat: number; zoom: number; heading: number;
+    } | null;
+    if (saved && typeof saved.lng === 'number') return saved;
+  } catch { /* ignore */ }
+  return { ...DEFAULT_POSITION, heading: 0 };
+}
+
+const startPos = initialPosition();
+const startWorld = lngLatToWorld(startPos.lng, startPos.lat);
+
+const physics = new VehiclePhysics(
+  startWorld,
+  normalizeHeading(startPos.heading),
+  (params.get('roadlock') ?? localStorage.getItem('md_roadlock') ?? '1') !== '0',
+);
+const demo = params.get('demo') === '1';
+let carId = params.get('car') ?? localStorage.getItem('md_car') ?? CARS[0].id;
+let paint: string | null = (params.get('paint') ?? localStorage.getItem('md_paint') ?? '') || null;
+
+/** GAME (procedural OSM Three.js city) vs PHOTO (Google 3D Tiles visuals). */
+const photoKey = resolveGoogleMapsApiKey(params);
+function initialRenderMode(): RenderMode {
+  const m = params.get('mode');
+  if (m === 'photo' || m === 'game') return m;
+  if (params.get('photo') === '1') return 'photo';
+  const saved = localStorage.getItem('md_renderMode');
+  return saved === 'photo' ? 'photo' : 'game';
+}
+let renderMode: RenderMode = initialRenderMode();
+const photoWantedAtBoot = renderMode === 'photo' && !photoKey;
+if (renderMode === 'photo' && !photoKey) renderMode = 'game';
+
+function carDefById(id: string): CarDef {
+  return CARS.find((c) => c.id === id) ?? CARS[0];
+}
+function currentLngLat() {
+  return worldToLngLat(physics.world);
+}
+
+// ---------------------------------------------------------------- dom refs
+const $ = (id: string) => document.getElementById(id)!;
+const gameEl = $('game');
+const loadingEl = $('loading');
+const loadText = $('loadText');
+const speedValue = $('speedValue');
+const gearValue = $('gearValue');
+const surfaceValue = $('surfaceValue');
+const fpsValue = $('fpsValue');
+const placeChip = $('placeChip');
+const toastEl = $('toast');
+
+let toastTimer = 0;
+function toast(msg: string, ms = 3200) {
+  toastEl.textContent = msg;
+  toastEl.hidden = false;
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => { toastEl.hidden = true; }, ms);
+}
+
+// ---------------------------------------------------------------- world + car
+let quality = qualitySettings(
+  ((): QualityLevel => {
+    const qp = params.get('quality');
+    if (qp === 'high' || qp === 'medium' || qp === 'low') return qp;
+    return loadQuality();
+  })(),
+);
+const camController = new CameraController(1);
+{
+  const savedCam = localStorage.getItem('md_cam');
+  if (savedCam && (CAM_MODES as string[]).includes(savedCam)) camController.mode = savedCam as typeof camController.mode;
+  const camParam = params.get('cam');
+  if (camParam && (CAM_MODES as string[]).includes(camParam)) camController.mode = camParam as typeof camController.mode;
+}
+const world = new WorldRenderer(gameEl, quality, camController.camera, startWorld);
+const store = world.store;
+const carModel = new CarModel();
+world.add(carModel.group);
+carModel.group.rotation.order = 'YXZ';
+{
+  const hourParam = parseFloat(params.get('hour') ?? '');
+  if (Number.isFinite(hourParam)) world.localHourOverride = ((hourParam % 24) + 24) % 24;
+}
+
+// ---------------------------------------------------------------- GAME/PHOTO mode
+const photoBtn = $('btnPhotoMode') as HTMLButtonElement;
+const photoAttributionEl = $('photoAttribution');
+
+function syncPhotoButton() {
+  const isPhoto = renderMode === 'photo';
+  photoBtn.classList.toggle('on', isPhoto);
+  photoBtn.setAttribute('aria-pressed', String(isPhoto));
+  photoBtn.title = isPhoto
+    ? 'Photo mode on — real Google 3D Tiles (click for GAME mode)'
+    : 'Photo mode — real Google 3D Tiles (needs a Google Maps API key)';
+  photoAttributionEl.hidden = !isPhoto;
+}
+
+async function setRenderMode(mode: RenderMode, opts: { announce?: boolean } = {}): Promise<boolean> {
+  const announce = opts.announce ?? true;
+  if (mode === 'photo' && !photoKey) {
+    toast('📷 Photo mode needs a Google Maps API key — set VITE_GOOGLE_MAPS_API_KEY in .env.local (see Help ❓). Staying in GAME mode.');
+    return false;
+  }
+  if (mode === renderMode && world.mode === mode) {
+    syncPhotoButton();
+    return true;
+  }
+  renderMode = mode;
+  localStorage.setItem('md_renderMode', mode);
+  syncPhotoButton();
+  if (mode === 'photo') {
+    photoAttributionEl.textContent = 'Imagery © Google — loading photo tiles…';
+    if (announce) toast('📷 Photo mode — streaming real Google 3D Tiles…');
+  }
+  const ok = await world.setMode(mode, photoKey);
+  if (!ok && mode === 'photo') {
+    renderMode = 'game';
+    localStorage.setItem('md_renderMode', 'game');
+    syncPhotoButton();
+    if (announce) toast('📷 Photo mode unavailable here — GAME mode.');
+    return false;
+  }
+  if (announce && mode === 'game') toast('🎮 GAME mode — procedural Three.js city.');
+  persist(true);
+  return true;
+}
+
+world.onPhotoReady = () => {
+  if (renderMode === 'photo') toast('📷 Photo mode ready — real streets, same driving.');
+};
+world.onPhotoError = (msg) => {
+  if (renderMode !== 'photo') return;
+  renderMode = 'game';
+  localStorage.setItem('md_renderMode', 'game');
+  void world.setMode('game');
+  syncPhotoButton();
+  toast(msg);
+};
+world.onPhotoAttribution = (text) => {
+  if (renderMode === 'photo') photoAttributionEl.textContent = text || 'Imagery © Google';
+};
+photoBtn.addEventListener('click', () => {
+  void setRenderMode(renderMode === 'photo' ? 'game' : 'photo');
+});
+syncPhotoButton();
+if (renderMode === 'photo') void setRenderMode('photo', { announce: false });
+if (photoWantedAtBoot) {
+  window.setTimeout(() => {
+    toast('📷 Photo mode needs a Google Maps API key — set VITE_GOOGLE_MAPS_API_KEY in .env.local (see Help ❓). Driving in GAME mode.');
+  }, 800);
+}
+const minimap = new Minimap($('minimap') as HTMLCanvasElement, store);
+const input = new Input();
+const audio = new EngineAudio();
+
+let loadingDone = false;
+function finishLoading() {
+  if (loadingDone) return;
+  loadingDone = true;
+  loadingEl.classList.add('done');
+  window.setTimeout(() => loadingEl.remove(), 600);
+}
+window.setTimeout(finishLoading, 15000);
+
+function snapNow(alignHeading: boolean) {
+  const { lng, lat } = currentLngLat();
+  const s = store.snapToRoad(lng, lat, physics.headingDeg);
+  if (!s) return false;
+  physics.world = lngLatToWorld(s.lng, s.lat);
+  if (alignHeading || !params.get('heading')) physics.headingDeg = s.headingDeg;
+  return true;
+}
+
+// Boot: fetch the centre chunk and load the car in parallel, snap to a road,
+// then backfill neighbouring chunks in the background.
+void (async () => {
+  loadText.textContent = 'Loading the world…';
+  const carReady = carModel.load(carDefById(carId)).then(() => {
+    if (paint) carModel.setPaint(paint);
+  });
+  const areaReady = world.ensureArea(physics.world, 0); // centre cell first; neighbours backfill below
+  await Promise.allSettled([carReady, areaReady]);
+  snapNow(false);
+  camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, world.anchorWorld);
+  finishLoading();
+  void world.ensureArea(physics.world, quality.chunkRadiusCells);
+})();
+
+// ---------------------------------------------------------------- persistence + place name
+let lastSaved = 0;
+function persist(force = false) {
+  const now = performance.now();
+  if (!force && now - lastSaved < 1000) return;
+  lastSaved = now;
+  const { lng, lat } = currentLngLat();
+  localStorage.setItem('md_pos', JSON.stringify({ lng, lat, zoom: 21, heading: physics.headingDeg }));
+  localStorage.setItem('md_car', carId);
+  localStorage.setItem('md_paint', paint ?? '');
+  localStorage.setItem('md_cam', camController.mode);
+  localStorage.setItem('md_renderMode', renderMode);
+  localStorage.setItem('md_roadlock', physics.roadLock ? '1' : '0');
+  try {
+    history.replaceState(null, '', `#${lat.toFixed(5)},${lng.toFixed(5)},21`);
+  } catch { /* file:// etc */ }
+}
+
+let geoCenter: WorldPoint | null = null;
+let lastRoadName = '';
+let lastPlaceName = '';
+async function updatePlaceName(force = false) {
+  const roadName = store.nearestRoadName(physics.world);
+  const placeName = store.nearestPlace(physics.world, 900, 'place')?.place.name ?? '';
+  if ((roadName && roadName !== lastRoadName) || (placeName && placeName !== lastPlaceName)) {
+    lastRoadName = roadName;
+    lastPlaceName = placeName;
+    const parts = [roadName ? `🛣️ ${roadName}` : '', placeName ? `📍 ${placeName}` : ''].filter(Boolean);
+    if (parts.length) placeChip.textContent = parts.join(' · ');
+    return;
+  }
+  if (!force && geoCenter) {
+    const dx = physics.world.x - geoCenter.x;
+    const dy = physics.world.y - geoCenter.y;
+    if (dx * dx + dy * dy < 600 * 600) return;
+  }
+  geoCenter = { ...physics.world };
+  const { lng, lat } = currentLngLat();
+  try {
+    const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=12&accept-language=en&lat=${lat}&lon=${lng}`);
+    if (!res.ok) throw new Error();
+    const d = (await res.json()) as { address?: Record<string, string> };
+    const a = d.address ?? {};
+    const city = a.city ?? a.town ?? a.village ?? a.municipality ?? a.county;
+    const district = a.suburb ?? a.neighbourhood ?? a.city_district ?? a.quarter;
+    const label = [...new Set([district, city, a.country].filter(Boolean))].join(', ');
+    if (label && !roadName) placeChip.textContent = `📍 ${label}`;
+  } catch { /* keep previous label */ }
+}
+
+// ---------------------------------------------------------------- travel
+async function travelTo(lng: number, lat: number, headingDeg?: number, label?: string) {
+  toast(label ? `Driving in ${label}` : 'Travelling…');
+  physics.world = lngLatToWorld(normalizeLng(lng), lat);
+  if (headingDeg !== undefined) physics.headingDeg = normalizeHeading(headingDeg);
+  physics.speedMs = 0;
+  world.setAnchor(physics.world);
+  await world.ensureArea(physics.world, 1);
+  snapNow(true);
+  camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, world.anchorWorld);
+  persist(true);
+  void updatePlaceName(true);
+  if (label) toast(`Driving in ${label}`);
+}
+
+function presetTravel(p: { name: string; lng: number; lat: number }) {
+  void travelTo(p.lng, p.lat, physics.headingDeg, p.name.replace(/^\S+\s/, ''));
+}
+
+{
+  const wrap = $('presets');
+  for (const p of PRESET_CITIES) {
+    const b = document.createElement('button');
+    b.className = 'chip';
+    b.textContent = p.name;
+    b.setAttribute('aria-label', `Drive to ${p.name}`);
+    b.addEventListener('click', () => presetTravel(p));
+    wrap.appendChild(b);
+  }
+}
+
+// ---------------------------------------------------------------- map picker
+let pickerMap: maplibregl.Map | null = null;
+let pickerMarker: maplibregl.Marker | null = null;
+let pickerSel: { lng: number; lat: number } | null = null;
+
+async function setPickerSelection(lng: number, lat: number) {
+  pickerSel = { lng, lat };
+  if (!pickerMap) return;
+  if (!pickerMarker) {
+    pickerMarker = new maplibregl.Marker({ color: '#3fa9f5' }).setLngLat([lng, lat]).addTo(pickerMap);
+  } else {
+    pickerMarker.setLngLat([lng, lat]);
+  }
+  const btn = $('btnDriveHere') as HTMLButtonElement;
+  btn.disabled = false;
+  const label = $('pickerLabel');
+  label.textContent = '📍 Finding place…';
+  try {
+    const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14&accept-language=en&lat=${lat}&lon=${lng}`);
+    if (res.ok) {
+      const d = (await res.json()) as { display_name?: string };
+      const name = d.display_name?.split(', ').slice(0, 3).join(', ');
+      if (name && pickerSel && pickerSel.lng === lng && pickerSel.lat === lat) {
+        label.textContent = `📍 ${name}`;
+        return;
+      }
+    }
+  } catch { /* fall through to coords */ }
+  if (pickerSel && pickerSel.lng === lng && pickerSel.lat === lat) {
+    label.textContent = `📍 ${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+  }
+}
+
+function openMapPicker() {
+  openModal('mapModal');
+  const ll = currentLngLat();
+  if (!pickerMap) {
+    pickerMap = new maplibregl.Map({
+      container: 'pickerMap',
+      style: STYLE_URL,
+      center: [ll.lng, ll.lat],
+      zoom: 13,
+      attributionControl: { compact: true },
+    });
+    pickerMap.on('click', (e) => {
+      void setPickerSelection(e.lngLat.lng, e.lngLat.lat);
+    });
+  } else {
+    pickerMap.setCenter([ll.lng, ll.lat]);
+  }
+  window.setTimeout(() => pickerMap?.resize(), 60);
+}
+
+$('btnMapPicker').addEventListener('click', openMapPicker);
+$('minimapWrap').addEventListener('click', openMapPicker);
+$('btnDriveHere').addEventListener('click', () => {
+  if (!pickerSel) return;
+  const label = $('pickerLabel').textContent?.replace(/^📍\s*/, '') || undefined;
+  closeModals();
+  void travelTo(pickerSel.lng, pickerSel.lat, physics.headingDeg, label);
+});
+
+// ---------------------------------------------------------------- search UI
+const searchInput = $('searchInput') as HTMLInputElement;
+const searchResults = $('searchResults') as HTMLUListElement;
+const searchStatus = $('searchStatus') as HTMLDivElement;
+const clearBtn = $('searchClear') as HTMLButtonElement;
+
+let abortCtl: AbortController | null = null;
+let searchTimer = 0;
+let activeResult = -1;
+let currentResults: Place[] = [];
+
+function renderResults() {
+  searchResults.innerHTML = '';
+  currentResults.forEach((r, i) => {
+    const li = document.createElement('li');
+    li.setAttribute('role', 'option');
+    if (i === activeResult) li.classList.add('active');
+    const name = document.createElement('span');
+    name.className = 'r-name';
+    name.textContent = r.name;
+    const sub = document.createElement('span');
+    sub.className = 'r-sub';
+    sub.textContent = r.sub;
+    li.dataset.idx = String(i);
+    li.append(name, sub);
+    li.addEventListener('mouseenter', () => {
+      // Hover must NOT re-render: replacing the row under the pointer breaks
+      // the pending click/tap (element detached mid-gesture).
+      if (activeResult === i) return;
+      activeResult = i;
+      searchResults.querySelectorAll('li').forEach((el) => el.classList.toggle('active', el === li));
+    });
+    searchResults.appendChild(li);
+  });
+}
+
+// Delegate clicks so they survive list re-renders.
+searchResults.addEventListener('click', (e) => {
+  const li = (e.target as HTMLElement).closest('li[data-idx]');
+  if (!li) return;
+  const r = currentResults[Number((li as HTMLElement).dataset.idx)];
+  if (r) selectPlace(r);
+});
+
+function selectPlace(r: Place) {
+  searchResults.innerHTML = '';
+  currentResults = [];
+  activeResult = -1;
+  searchInput.value = '';
+  clearBtn.hidden = true;
+  searchStatus.hidden = true;
+  void travelTo(r.lng, r.lat, physics.headingDeg, r.name);
+}
+
+async function runSearch(q: string) {
+  abortCtl?.abort();
+  abortCtl = new AbortController();
+  searchStatus.hidden = false;
+  searchStatus.textContent = 'Searching…';
+  try {
+    const results = await searchPlaces(q, abortCtl.signal);
+    if (abortCtl.signal.aborted) return;
+    currentResults = results;
+    activeResult = results.length ? 0 : -1;
+    searchStatus.hidden = results.length > 0;
+    if (!results.length) searchStatus.textContent = 'No places found — try a city name.';
+    renderResults();
+  } catch {
+    if (abortCtl.signal.aborted) return;
+    searchStatus.textContent = 'Search is unreachable right now — use a preset city below.';
+  }
+}
+
+searchInput.addEventListener('input', () => {
+  clearBtn.hidden = searchInput.value.length === 0;
+  window.clearTimeout(searchTimer);
+  const q = searchInput.value.trim();
+  if (q.length < 2) {
+    abortCtl?.abort();
+    currentResults = [];
+    renderResults();
+    searchStatus.hidden = true;
+    return;
+  }
+  searchTimer = window.setTimeout(() => void runSearch(q), 300);
+});
+searchInput.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown') { activeResult = Math.min(currentResults.length - 1, activeResult + 1); renderResults(); e.preventDefault(); }
+  else if (e.key === 'ArrowUp') { activeResult = Math.max(0, activeResult - 1); renderResults(); e.preventDefault(); }
+  else if (e.key === 'Enter') {
+    e.preventDefault();
+    if (currentResults[activeResult]) selectPlace(currentResults[activeResult]);
+  } else if (e.key === 'Escape') {
+    searchResults.innerHTML = '';
+    currentResults = [];
+    searchInput.blur();
+  }
+});
+clearBtn.addEventListener('click', () => {
+  searchInput.value = '';
+  clearBtn.hidden = true;
+  currentResults = [];
+  renderResults();
+  searchStatus.hidden = true;
+  searchInput.focus();
+});
+$('searchForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (currentResults[activeResult]) selectPlace(currentResults[activeResult]);
+});
+
+// ---------------------------------------------------------------- toolbar + modals
+function setMutedIcon() {
+  const btn = $('btnSound');
+  btn.textContent = audio.muted ? '🔇' : '🔊';
+  btn.classList.toggle('off', audio.muted);
+}
+setMutedIcon();
+$('btnSound').addEventListener('click', () => {
+  audio.ensure();
+  audio.setMuted(!audio.muted);
+  setMutedIcon();
+  toast(audio.muted ? 'Sound off' : 'Sound on');
+});
+
+function setRoadLock(v: boolean, announce = false) {
+  physics.roadLock = v;
+  localStorage.setItem('md_roadlock', v ? '1' : '0');
+  const b = $('btnRoadLock');
+  b.classList.toggle('off', !v);
+  b.setAttribute('aria-pressed', String(v));
+  if (announce) toast(v ? 'Road lock on — the car stays on roads' : 'Road lock off — free driving anywhere');
+}
+$('btnRoadLock').addEventListener('click', () => setRoadLock(!physics.roadLock, true));
+setRoadLock(physics.roadLock);
+
+$('btnLocate').addEventListener('click', () => {
+  if (!navigator.geolocation) { toast('Geolocation is not available in this browser.'); return; }
+  toast('Finding your location…');
+  navigator.geolocation.getCurrentPosition(
+    (pos) => void travelTo(pos.coords.longitude, pos.coords.latitude, physics.headingDeg, 'your location'),
+    () => toast('Location permission denied — use search or a preset city.'),
+    { timeout: 8000 },
+  );
+});
+
+const CAM_LABELS: Record<string, string> = { chase: 'GTA driving camera', top: 'Top-down map camera', low: 'Low street camera' };
+function cycleCamera() {
+  const mode = camController.cycle();
+  camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, world.anchorWorld);
+  persist(true);
+  toast(CAM_LABELS[mode]);
+}
+$('btnCamera').addEventListener('click', cycleCamera);
+
+function openModal(id: string) { $(id).hidden = false; }
+function closeModals() {
+  for (const id of ['garageModal', 'helpModal', 'creditsModal', 'mapModal']) $(id).hidden = true;
+}
+$('btnGarage').addEventListener('click', () => { buildGarage(); openModal('garageModal'); });
+$('btnHelp').addEventListener('click', () => openModal('helpModal'));
+$('btnCredits').addEventListener('click', () => openModal('creditsModal'));
+document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', closeModals));
+for (const id of ['garageModal', 'helpModal', 'creditsModal', 'mapModal']) {
+  $(id).addEventListener('click', (e) => { if (e.target === $(id)) closeModals(); });
+}
+
+function buildGarage() {
+  const list = $('carList');
+  list.innerHTML = '';
+  for (const car of CARS) {
+    const card = document.createElement('button');
+    card.className = 'car-card' + (car.id === carId ? ' selected' : '');
+    const img = document.createElement('img');
+    img.src = `${import.meta.env.BASE_URL}${car.preview}`;
+    img.alt = car.name;
+    img.loading = 'lazy';
+    const name = document.createElement('div');
+    name.className = 'car-name';
+    name.textContent = car.name;
+    const desc = document.createElement('div');
+    desc.className = 'car-desc';
+    desc.textContent = car.desc;
+    const credit = document.createElement('div');
+    credit.className = 'car-credit';
+    credit.textContent = car.credit;
+    card.append(img, name, desc, credit);
+    card.addEventListener('click', () => {
+      carId = car.id;
+      persist(true);
+      void carModel.load(car).then(() => {
+        if (paint) carModel.setPaint(paint);
+        buildGarage();
+      });
+      toast(`${car.name} — ready to drive`);
+    });
+    list.appendChild(card);
+  }
+
+  const row = $('paintRow');
+  row.innerHTML = '';
+  for (const p of PAINT_COLORS) {
+    const b = document.createElement('button');
+    b.className = 'swatch' + (p.hex === null ? ' original' : '') + ((p.hex ?? null) === paint ? ' selected' : '');
+    if (p.hex) b.style.background = p.hex;
+    b.title = p.name;
+    b.setAttribute('aria-label', `Paint: ${p.name}`);
+    b.addEventListener('click', () => {
+      paint = p.hex;
+      carModel.setPaint(p.hex);
+      persist(true);
+      buildGarage();
+    });
+    row.appendChild(b);
+  }
+  const label = document.createElement('span');
+  label.className = 'paint-label';
+  label.textContent = '“Original” = the factory colour from the model.';
+  row.appendChild(label);
+}
+
+// quality select (help modal)
+{
+  const sel = $('qualitySel') as HTMLSelectElement | null;
+  if (sel) {
+    sel.value = quality.level;
+    sel.addEventListener('change', () => {
+      const level = sel.value as QualityLevel;
+      quality = qualitySettings(level);
+      saveQuality(level);
+      world.applyQuality(quality);
+      toast(`Graphics quality: ${level}`);
+    });
+  }
+}
+
+// keyboard UI shortcuts
+window.addEventListener('keydown', (e) => {
+  const tag = (e.target as HTMLElement | null)?.tagName;
+  const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  if (e.key === 'Escape') { closeModals(); return; }
+  if (typing) return;
+  if (e.key === 'c' || e.key === 'C') cycleCamera();
+  if (e.key === 'p' || e.key === 'P') void setRenderMode(renderMode === 'photo' ? 'game' : 'photo');
+  if (e.key === 'h' || e.key === 'H') openModal('helpModal');
+});
+
+// touch controls
+input.bindHold($('tcLeft'), (d) => { input.state.left = d; });
+input.bindHold($('tcRight'), (d) => { input.state.right = d; });
+input.bindHold($('tcGas'), (d) => { input.state.accelerate = d; });
+input.bindHold($('tcBrake'), (d) => { input.state.brake = d; });
+input.bindHold($('tcHand'), (d) => { input.state.handbrake = d; });
+input.onFirstInput = () => audio.ensure();
+input.attach();
+
+// The camera always follows the car; wheel only adjusts chase distance.
+world.domElement.addEventListener('wheel', (e) => {
+  camController.distBias = Math.max(-3, Math.min(16, camController.distBias + (e.deltaY > 0 ? 1.2 : -1.2)));
+}, { passive: true });
+
+// ---------------------------------------------------------------- HUD
+let hudTimer = 0;
+let fps = 0;
+let fpsFrames = 0;
+let fpsLast = performance.now();
+function updateHud() {
+  const kmh = Math.round(Math.abs(physics.speedMs) * 3.6);
+  speedValue.textContent = String(kmh);
+  gearValue.textContent = physics.speedMs > 0.5 ? 'D' : physics.speedMs < -0.5 ? 'R' : 'N';
+  const off = !physics.onRoad;
+  surfaceValue.textContent = off ? 'off-road' : 'road';
+  surfaceValue.classList.toggle('offroad', off);
+  fpsValue.textContent = `${Math.round(fps)} FPS`;
+}
+
+// ---------------------------------------------------------------- main loop
+let lastTime = performance.now();
+let accumulator = 0;
+const STEP = 1 / 120;
+let minimapTimer = 0;
+let persistTimer = 0;
+
+function frame(now: number) {
+  requestAnimationFrame(frame);
+  fpsFrames++;
+  if (now - fpsLast >= 500) {
+    fps = (fpsFrames * 1000) / (now - fpsLast);
+    fpsFrames = 0;
+    fpsLast = now;
+  }
+  let dt = (now - lastTime) / 1000;
+  lastTime = now;
+  if (dt > 0.1) dt = 0.1;
+  if (document.hidden) return;
+
+  accumulator += dt;
+  let iter = 0;
+  while (accumulator >= STEP && iter < 20) {
+    physics.step(STEP, input.state, store, demo, (w) => world.heightAtGame(w));
+    accumulator -= STEP;
+    iter++;
+  }
+  if (iter >= 20) accumulator = 0;
+
+  const carLocal = world.localPos(physics.world);
+  carModel.group.position.copy(carLocal);
+  carModel.group.rotation.y = Math.PI - (physics.headingDeg * Math.PI) / 180;
+  // Terrain pitch (GAME): nose up/down with the DEM slope along the heading.
+  {
+    let targetPitch = 0;
+    if (world.mode === 'game') {
+      const hRad = (physics.headingDeg * Math.PI) / 180;
+      const fx = Math.sin(hRad), fy = Math.cos(hRad);
+      const hF = world.heightAtGame({ x: physics.world.x + fx * 2.2, y: physics.world.y + fy * 2.2 });
+      const hB = world.heightAtGame({ x: physics.world.x - fx * 2.2, y: physics.world.y - fy * 2.2 });
+      if (hF !== null && hB !== null) targetPitch = -Math.atan2(hF - hB, 4.4);
+    }
+    const kp = Math.min(1, Math.max(dt, 0.001) * 6);
+    carModel.group.rotation.x += (targetPitch - carModel.group.rotation.x) * kp;
+  }
+  carModel.setHeadlights(world.nightFactor);
+  carModel.updateVisual(dt, physics.speedMs, physics.steerVis);
+
+  world.update(physics.world, carLocal, physics.headingDeg, dt);
+  camController.update(dt, carLocal, physics.headingDeg, physics.speedMs, store, world.anchorWorld);
+  world.render();
+
+  audio.update(
+    physics.speedMs,
+    input.state.accelerate ? 1 : 0,
+    input.state.handbrake && Math.abs(physics.speedMs) > 5,
+  );
+
+  hudTimer += dt;
+  if (hudTimer > 0.1) {
+    hudTimer = 0;
+    updateHud();
+  }
+  minimapTimer += dt;
+  if (minimapTimer > 0.1) {
+    minimapTimer = 0;
+    minimap.draw(physics.world, physics.headingDeg, fps);
+  }
+  persistTimer += dt;
+  if (persistTimer > 1) {
+    persistTimer = 0;
+    persist();
+    void updatePlaceName();
+  }
+}
+
+window.addEventListener('resize', () => world.resize());
+document.addEventListener('visibilitychange', () => {
+  lastTime = performance.now();
+  accumulator = 0;
+  if (document.hidden) persist(true);
+});
+window.addEventListener('beforeunload', () => persist(true));
+
+// ---------------------------------------------------------------- debug bridge (screenshots/tests)
+interface MapDriveDebug {
+  teleport: (lng: number, lat: number, headingDeg?: number) => Promise<void>;
+  setCar: (id: string) => void;
+  setZoomBias: (v: number) => void;
+  setRoadLock: (v: boolean) => void;
+  setRenderMode: (mode: RenderMode) => Promise<boolean>;
+  state: () => Record<string, unknown>;
+  map: unknown;
+}
+(window as unknown as { __mapDrive: MapDriveDebug }).__mapDrive = {
+  teleport: async (lng, lat, headingDeg = 0) => {
+    await travelTo(lng, lat, headingDeg);
+  },
+  setCar: (id: string) => {
+    const def = carDefById(id);
+    carId = def.id;
+    void carModel.load(def).then(() => { if (paint) carModel.setPaint(paint); });
+  },
+  setZoomBias: (v: number) => { camController.distBias = v; },
+  setRoadLock: (v: boolean) => setRoadLock(v),
+  setRenderMode: (mode: RenderMode) => setRenderMode(mode),
+  state: () => ({
+    world: physics.world,
+    headingDeg: physics.headingDeg,
+    speedMs: physics.speedMs,
+    steerVis: physics.steerVis,
+    onRoad: physics.onRoad,
+    roadLock: physics.roadLock,
+    camMode: camController.mode,
+    carId,
+    paint,
+    renderMode,
+    photoStatus: world.photoStatus,
+    photoGroundY: Math.round(world.photoGroundY * 100) / 100,
+    groundY: Math.round(world.groundY * 100) / 100,
+    elevationAtCar: (() => { const h = world.heightAtGame(physics.world); return h === null ? null : Math.round(h * 10) / 10; })(),
+    nightFactor: Math.round(world.nightFactor * 100) / 100,
+    trafficCount: world.traffic?.agentCount ?? 0,
+    hasGoogleKey: !!photoKey,
+    demo,
+    fps: Math.round(fps),
+    lngLat: currentLngLat(),
+    kmh: Math.round(Math.abs(physics.speedMs) * 3.6),
+  }),
+  map: null,
+};
+
+updateHud();
+void updatePlaceName(true);
+if (params.get('garage') === '1') {
+  buildGarage();
+  openModal('garageModal');
+}
+requestAnimationFrame(frame);
