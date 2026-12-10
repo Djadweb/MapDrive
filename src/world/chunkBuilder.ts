@@ -1,13 +1,15 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { BuildingData, ChunkData, PlaceLabel, RoadData } from '../map-data/osm';
-import type { WorldPoint as OsmWorldPoint } from '../geo';
+import type { GroundPoint } from '../geo';
 import { getAsphaltTexture, getFacadeTextures, getGrassTexture, getSidewalkTexture, hash01 } from './textures';
 import { CELL_SIZE } from '../map-data/osm';
 
 type V3 = THREE.Vector3;
 
-function toLocal(w: OsmWorldPoint, anchor: OsmWorldPoint): V3 {
+/** Ground point -> scene-local. `anchor` is the frame anchor ground point
+ *  (the origin), so local coords are true-metre offsets from the anchor. */
+function toLocal(w: GroundPoint, anchor: GroundPoint): V3 {
   return new THREE.Vector3(w.x - anchor.x, 0, -(w.y - anchor.y));
 }
 
@@ -137,7 +139,7 @@ function distPtSeg2(px: number, pz: number, ax: number, az: number, bx: number, 
   return Math.hypot(px - (ax + vx * t), pz - (az + vz * t));
 }
 
-function pointInPoly(x: number, y: number, poly: OsmWorldPoint[]): boolean {
+function pointInPoly(x: number, y: number, poly: GroundPoint[]): boolean {
   let inside = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
     const xi = poly[i].x, yi = poly[i].y;
@@ -154,7 +156,7 @@ function pointInPoly(x: number, y: number, poly: OsmWorldPoint[]): boolean {
 // everywhere you can drive. Deterministic per cell: chunkBuilder renders
 // exactly the footprints OsmStore registers for collision/minimap.
 export interface InfillBuilding {
-  polygon: OsmWorldPoint[]; // world (Mercator) metres
+  polygon: GroundPoint[]; // ground (true) metres, anchor-local
   heightM: number;
   kind: 'infill-block' | 'infill-house' | 'infill-villa';
   id: number;
@@ -259,7 +261,7 @@ export function generateInfillBuildings(
 
   // Per-segment accepted spans, so side buildings don't overlap each other.
   const usedSpans = new Map<number, { lo: number; hi: number; side: number }[]>();
-  const placed: { minX: number; maxX: number; minY: number; maxY: number; poly: OsmWorldPoint[] }[] = [];
+  const placed: { minX: number; maxX: number; minY: number; maxY: number; poly: GroundPoint[] }[] = [];
 
   for (let si = 0; si < segs.length; si++) {
     const s = segs[si];
@@ -311,7 +313,7 @@ export function generateInfillBuildings(
         [pos - 1.5, off + depth / 2],
         [pos - front - 1.5, off + depth / 2],
       ];
-      const poly: OsmWorldPoint[] = cornersUV.map(([uu, vv]) => ({
+      const poly: GroundPoint[] = cornersUV.map(([uu, vv]) => ({
         x: s.ax + ux * (uu + jit()) + nx * (vv + jit()),
         y: s.ay + uy * (uu + jit()) + ny * (vv + jit()),
       }));
@@ -415,7 +417,7 @@ export function generateInfillBuildings(
         const d = kind === 'infill-block' ? 9 + rng() * 4 : kind === 'infill-house' ? 6.5 + rng() * 3 : 8 + rng() * 4;
         const hw = w / 2, hd = d / 2;
         const cornersUV2: [number, number][] = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]];
-        const poly: OsmWorldPoint[] = cornersUV2.map(([uu, vv]) => ({
+        const poly: GroundPoint[] = cornersUV2.map(([uu, vv]) => ({
           x: jx + uu * cosT - vv * sinT,
           y: jy + uu * sinT + vv * cosT,
         }));
@@ -462,15 +464,15 @@ function shrinkAwayFromRoads(b: BuildingData, roads: RoadData[]): BuildingData {
 // ---------------------------------------------------------------- chunk builder
 export function buildChunk(
   data: ChunkData,
-  anchor: OsmWorldPoint,
+  anchor: GroundPoint,
   treeDensity: number,
-  heightAt?: (w: OsmWorldPoint) => number | null,
+  heightAt?: (w: GroundPoint) => number | null,
 ): THREE.Group {
   const mats = materials();
   const group = new THREE.Group();
-  const heightOf = (w: OsmWorldPoint): number => (heightAt ? (heightAt(w) ?? 0) : 0);
+  const heightOf = (w: GroundPoint): number => (heightAt ? (heightAt(w) ?? 0) : 0);
   // y is an OFFSET above the terrain height at w (0 = on the ground).
-  const L = (w: OsmWorldPoint, y = 0): V3 => {
+  const L = (w: GroundPoint, y = 0): V3 => {
     const v = toLocal(w, anchor);
     v.y = heightOf(w) + y;
     return v;

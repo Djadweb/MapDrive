@@ -1,4 +1,4 @@
-import { lngLatToWorld, worldToLngLat, clamp, normalizeHeading, type WorldPoint } from '../geo';
+import { clamp, normalizeHeading, unwrapLngNear, type GeoFrame, type GroundPoint } from '../geo';
 import { decodeMvt, type MvtTile } from './mvt';
 import { generateInfillBuildings } from '../world/chunkBuilder';
 
@@ -11,16 +11,16 @@ export interface RoadData {
   lanes: number;
   oneway: boolean;
   nodeIds: number[];
-  /** Mercator metres */
-  pts: WorldPoint[];
+  /** Ground metres (anchor-local true metres) */
+  pts: GroundPoint[];
 }
 
 export interface BuildingData {
   id: number;
   kind: string;
   heightM: number;
-  /** outer ring, Mercator metres */
-  polygon: WorldPoint[];
+  /** outer ring, ground metres */
+  polygon: GroundPoint[];
   minX: number;
   maxX: number;
   minY: number;
@@ -32,7 +32,7 @@ export type PointKind = 'tree' | 'lamp' | 'signal';
 export interface PointFeature {
   kind: PointKind;
   id: number;
-  world: WorldPoint;
+  world: GroundPoint;
 }
 
 export interface ChunkData {
@@ -42,8 +42,10 @@ export interface ChunkData {
   buildings: BuildingData[];
   points: PointFeature[];
   places: PlaceLabel[];
-  /** Area centre (for the single-area streaming mode) */
-  center?: WorldPoint;
+  /** Area centre (for the single-area streaming mode), ground metres */
+  center?: GroundPoint;
+  /** GeoFrame epoch this cell was assembled in; stale epochs are discarded */
+  frameEpoch?: number;
   /** Ground patch size in metres (defaults to CELL_SIZE) */
   groundSize?: number;
 }
@@ -66,11 +68,11 @@ export interface PlaceLabel {
   kind: 'place' | 'poi';
   /** place: city/town/suburb/… · poi: hospital/school/… */
   cls: string;
-  world: WorldPoint;
+  world: GroundPoint;
 }
 
 // ---------------------------------------------------------------- constants
-export const CELL_SIZE = 300; // metres
+export const CELL_SIZE = 300; // true metres (ground frame, 08 section 2.4)
 const FETCH_MARGIN = 130; // metres beyond the cell when querying Overpass
 
 const CLASS_WIDTH: Record<string, number> = {
@@ -120,7 +122,7 @@ function distPtSeg(px: number, py: number, ax: number, ay: number, bx: number, b
   return Math.hypot(px - (ax + vx * t), py - (ay + vy * t));
 }
 
-function pointInRing(x: number, y: number, ring: WorldPoint[]): boolean {
+function pointInRing(x: number, y: number, ring: GroundPoint[]): boolean {
   let inside = false;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
     const xi = ring[i].x, yi = ring[i].y;
@@ -181,13 +183,36 @@ export class OsmStore {
   private buildingList: BuildingData[] = [];
   private placeList: PlaceLabel[] = [];
   areaData: ChunkData | null = null;
-  areaCenter: WorldPoint | null = null;
+  areaCenter: GroundPoint | null = null;
+  /** Current anchor-local ground frame. Replaced (with a cell clear) on travel. */
+  frame: GeoFrame;
+
+  constructor(frame: GeoFrame) {
+    this.frame = frame;
+  }
+
+  /**
+   * Switch to a new frame (travel/teleport). Assembled cells and the index
+   * are in old-frame ground coordinates, so they are discarded; the decoded
+   * tile cache is keyed by tile x/y/z and is kept (08 section 2.3 rule 3).
+   */
+  setFrame(frame: GeoFrame) {
+    this.frame = frame;
+    this.cells.clear();
+    this.pending.clear();
+    this.areaData = null;
+    this.areaCenter = null;
+    this.segCache = [];
+    this.buildingList = [];
+    this.placeList = [];
+    this.segDirty = true;
+  }
 
   static cellKey(cx: number, cy: number): string {
     return `${cx},${cy}`;
   }
 
-  static cellOf(w: WorldPoint): { cx: number; cy: number } {
+  static cellOf(w: GroundPoint): { cx: number; cy: number } {
     return { cx: Math.floor(w.x / CELL_SIZE), cy: Math.floor(w.y / CELL_SIZE) };
   }
 
@@ -206,15 +231,18 @@ export class OsmStore {
     if (existing) return existing;
     const inflight = this.pending.get(key);
     if (inflight) return inflight;
+    const epoch = this.frame.epoch;
     const p = this.fetchCellFresh(cx, cy)
       .then((data) => {
         this.pending.delete(key);
-        if (data) {
+        // A travel/rebase mid-fetch makes the result stale: discard it.
+        if (data && this.frame.epoch === epoch) {
           this.cells.set(key, data);
           this.segDirty = true;
           this.rebuildIndex();
+          return data;
         }
-        return data;
+        return null;
       })
       .catch(() => {
         this.pending.delete(key);
@@ -271,12 +299,24 @@ export class OsmStore {
   }
 
   private async fetchCellFresh(cx: number, cy: number): Promise<ChunkData | null> {
+    const frame = this.frame;
+    // Cell bounds are ground (true) metres; the tile range is derived from
+    // the four corners converted through the frame, with longitudes
+    // unwrapped near the anchor so antimeridian ranges stay ordered.
     const x0 = cx * CELL_SIZE - FETCH_MARGIN;
     const x1 = (cx + 1) * CELL_SIZE + FETCH_MARGIN;
     const y0 = cy * CELL_SIZE - FETCH_MARGIN;
     const y1 = (cy + 1) * CELL_SIZE + FETCH_MARGIN;
-    const sw = worldToLngLat({ x: x0, y: y0 });
-    const ne = worldToLngLat({ x: x1, y: y1 });
+    const corners = [
+      frame.lngLatFromGround({ x: x0, y: y0 }),
+      frame.lngLatFromGround({ x: x1, y: y0 }),
+      frame.lngLatFromGround({ x: x0, y: y1 }),
+      frame.lngLatFromGround({ x: x1, y: y1 }),
+    ].map((c) => ({ lng: unwrapLngNear(c.lng, frame.anchorLng), lat: c.lat }));
+    const minLng = Math.min(...corners.map((c) => c.lng));
+    const maxLng = Math.max(...corners.map((c) => c.lng));
+    const minLat = Math.min(...corners.map((c) => c.lat));
+    const maxLat = Math.max(...corners.map((c) => c.lat));
     const z = 14;
     const n = Math.pow(2, z);
     const txOf = (lng: number) => Math.floor(((lng + 180) / 360) * n);
@@ -284,25 +324,29 @@ export class OsmStore {
       const r = (lat * Math.PI) / 180;
       return Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n);
     };
-    const tx0 = txOf(sw.lng);
-    const tx1 = txOf(ne.lng);
-    const ty0 = tyOf(ne.lat);
-    const ty1 = tyOf(sw.lat);
+    const tx0 = txOf(minLng);
+    const tx1 = txOf(maxLng);
+    const ty0 = tyOf(maxLat);
+    const ty1 = tyOf(minLat);
 
     const roads: RoadData[] = [];
     const buildings: BuildingData[] = [];
     const points: PointFeature[] = [];
     const places: PlaceLabel[] = [];
-    const inExpanded = (w: WorldPoint) => w.x >= x0 && w.x <= x1 && w.y >= y0 && w.y <= y1;
+    const inExpanded = (w: GroundPoint) => w.x >= x0 && w.x <= x1 && w.y >= y0 && w.y <= y1;
 
-    for (let tx = tx0; tx <= tx1; tx++) {
+    for (let txU = tx0; txU <= tx1; txU++) {
+      // Tile x wraps at the antimeridian; the unwrapped column drives the
+      // range, the wrapped column addresses the tile. Ground conversion is
+      // basis-relative, so wrapped longitudes need no special case.
+      const tx = ((txU % n) + n) % n;
       for (let ty = ty0; ty <= ty1; ty++) {
         const tile = await this.getTile(z, tx, ty);
         if (!tile) continue;
-        const conv = (lx: number, ly: number): WorldPoint => {
+        const conv = (lx: number, ly: number): GroundPoint => {
           const lng = ((tx + lx / tile.extent) / n) * 360 - 180;
           const latRad = Math.atan(Math.sinh(Math.PI * (1 - 2 * ((ty + ly / tile.extent) / n))));
-          return lngLatToWorld(lng, (latRad * 180) / Math.PI);
+          return frame.groundFromLngLat(lng, (latRad * 180) / Math.PI);
         };
 
         const transp = tile.layers.get('transportation');
@@ -415,7 +459,7 @@ export class OsmStore {
         }
       }
     }
-    return { cellX: cx, cellY: cy, roads, buildings, points, places };
+    return { cellX: cx, cellY: cy, roads, buildings, points, places, frameEpoch: frame.epoch };
   }
 
   private rebuildIndex() {
@@ -477,7 +521,7 @@ export class OsmStore {
   }
 
   /** Places within radius metres of a point, nearest first. */
-  placesNear(w: WorldPoint, radius: number): { place: PlaceLabel; dist: number }[] {
+  placesNear(w: GroundPoint, radius: number): { place: PlaceLabel; dist: number }[] {
     this.ensureIndex();
     return this.placeList
       .map((place) => ({ place, dist: Math.hypot(place.world.x - w.x, place.world.y - w.y) }))
@@ -486,7 +530,7 @@ export class OsmStore {
   }
 
   /** Nearest place (optionally restricted to place-kind), or null. */
-  nearestPlace(w: WorldPoint, maxDist: number, kind?: PlaceLabel['kind']): { place: PlaceLabel; dist: number } | null {
+  nearestPlace(w: GroundPoint, maxDist: number, kind?: PlaceLabel['kind']): { place: PlaceLabel; dist: number } | null {
     const near = this.placesNear(w, maxDist);
     const hit = kind ? near.find((r) => r.place.kind === kind) : near[0];
     return hit ?? null;
@@ -504,7 +548,7 @@ export class OsmStore {
   }
 
   /** Nearest road segment info, or null when no road data is loaded yet. */
-  nearestRoad(w: WorldPoint): { dist: number; tol: number; seg: RoadSeg } | null {
+  nearestRoad(w: GroundPoint): { dist: number; tol: number; seg: RoadSeg } | null {
     this.ensureIndex();
     let best: { dist: number; tol: number; seg: RoadSeg } | null = null;
     for (const s of this.segCache) {
@@ -519,7 +563,7 @@ export class OsmStore {
     return best;
   }
 
-  isNearRoad(w: WorldPoint): boolean {
+  isNearRoad(w: GroundPoint): boolean {
     this.ensureIndex();
     if (this.segCache.length === 0) return true; // fail open while loading
     for (const s of this.segCache) {
@@ -535,7 +579,7 @@ export class OsmStore {
     return false;
   }
 
-  insideBuilding(w: WorldPoint): boolean {
+  insideBuilding(w: GroundPoint): boolean {
     this.ensureIndex();
     for (const b of this.buildingList) {
       if (w.x < b.minX || w.x > b.maxX || w.y < b.minY || w.y > b.maxY) continue;
@@ -544,7 +588,7 @@ export class OsmStore {
     return false;
   }
 
-  nearestRoadName(w: WorldPoint): string {
+  nearestRoadName(w: GroundPoint): string {
     const n = this.nearestRoad(w);
     return n?.seg.name ?? '';
   }
@@ -554,14 +598,14 @@ export class OsmStore {
    *  segment doesn't win over the actual boulevard. */
   snapToRoad(lng: number, lat: number, desiredHeadingDeg: number) {
     this.ensureIndex();
-    const target = lngLatToWorld(lng, lat);
+    const target = this.frame.groundFromLngLat(lng, lat);
     const bonusFor = (cls: string) =>
       cls === 'motorway' || cls === 'trunk' ? 25
         : cls === 'primary' || cls === 'secondary' ? 15
           : cls === 'tertiary' || cls === 'minor' || cls === 'residential' ? 5
             : 0;
     let bestScore = Infinity;
-    let bestPoint: WorldPoint | null = null;
+    let bestPoint: GroundPoint | null = null;
     let bestHeading = 0;
     let bestDist = Infinity;
     for (const s of this.segCache) {
@@ -589,22 +633,22 @@ export class OsmStore {
     const headingDeg = angDiff(bestHeading, desiredHeadingDeg) <= angDiff(normalizeHeading(bestHeading + 180), desiredHeadingDeg)
       ? bestHeading
       : normalizeHeading(bestHeading + 180);
-    const ll = worldToLngLat(bestPoint);
-    return { lng: ll.lng, lat: ll.lat, headingDeg, dist: bestDist };
+    const ll = this.frame.lngLatFromGround(bestPoint);
+    return { lng: ll.lng, lat: ll.lat, headingDeg, dist: bestDist, ground: bestPoint };
   }
 
   /**
    * Fetch one big area (single Overpass query) around a centre point and make
    * it the active dataset. Returns cached data when the centre is close.
    */
-  async fetchArea(center: WorldPoint, radiusM = 650): Promise<ChunkData | null> {
+  async fetchArea(center: GroundPoint, radiusM = 650): Promise<ChunkData | null> {
     if (this.areaData && this.areaCenter) {
       const d = Math.hypot(center.x - this.areaCenter.x, center.y - this.areaCenter.y);
       if (d < 250) return this.areaData;
     }
     const half = radiusM + FETCH_MARGIN;
-    const sw = worldToLngLat({ x: center.x - half, y: center.y - half });
-    const ne = worldToLngLat({ x: center.x + half, y: center.y + half });
+    const sw = this.frame.lngLatFromGround({ x: center.x - half, y: center.y - half });
+    const ne = this.frame.lngLatFromGround({ x: center.x + half, y: center.y + half });
     let elements: OverpassElement[];
     try {
       elements = await fetchOverpass({ s: sw.lat, w: sw.lng, n: ne.lat, e: ne.lng });
@@ -625,7 +669,7 @@ export class OsmStore {
         const tags = el.tags ?? {};
         const n = nodes.get(el.id);
         if (!n) continue;
-        const world = lngLatToWorld(n.lng, n.lat);
+        const world = this.frame.groundFromLngLat(n.lng, n.lat);
         if (tags.natural === 'tree') points.push({ kind: 'tree', id: el.id, world });
         else if (tags.highway === 'street_lamp') points.push({ kind: 'lamp', id: el.id, world });
         else if (tags.highway === 'traffic_signals') points.push({ kind: 'signal', id: el.id, world });
@@ -633,12 +677,12 @@ export class OsmStore {
       }
       if (el.type !== 'way' || !el.nodes) continue;
       const tags = el.tags ?? {};
-      const pts: WorldPoint[] = [];
+      const pts: GroundPoint[] = [];
       let missing = false;
       for (const nid of el.nodes) {
         const n = nodes.get(nid);
         if (!n) { missing = true; break; }
-        pts.push(lngLatToWorld(n.lng, n.lat));
+        pts.push(this.frame.groundFromLngLat(n.lng, n.lat));
       }
       if (missing || pts.length < 2) continue;
       if (tags.highway) {
@@ -681,6 +725,7 @@ export class OsmStore {
       points,
       places: [],
       center: { ...center },
+      frameEpoch: this.frame.epoch,
       groundSize: (radiusM + FETCH_MARGIN) * 2,
     };
     this.areaData = data;

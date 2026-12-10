@@ -7,7 +7,7 @@ import { ElevationSampler } from './elevation';
 import { TrafficManager } from './Traffic';
 import { PlaceLabels } from './PlaceLabels';
 import type { QualitySettings } from '../settings';
-import { worldToLngLat, type WorldPoint } from '../geo';
+import type { GeoFrame, GroundPoint } from '../geo';
 import type { RenderMode } from '../config';
 
 /**
@@ -16,12 +16,14 @@ import type { RenderMode } from '../config';
  * OSM streaming/physics continue unchanged. Streams OSM grid cells
  * (300 m) around the car: fetch (Overpass, 3 concurrent) → build → dispose
  * beyond range. A world-locked fallback grass plane covers any gap while
- * neighbours are still fetching. Scene origin is anchored to a WorldPoint
- * (local metres near origin); re-anchor on long-distance travel.
+ * neighbours are still fetching. Scene origin is the current GeoFrame
+ * anchor (ground 0,0; local true metres near origin); rebase on travel.
  */
 export class WorldRenderer {
-  readonly store = new OsmStore();
+  readonly store: OsmStore;
   readonly elevation = new ElevationSampler();
+  /** Current anchor-local ground frame (replaced on travel/teleport). */
+  frame: GeoFrame;
   /** 'game' = procedural OSM city meshes; 'photo' = Google 3D Tiles visuals. */
   mode: RenderMode = 'game';
   photo: PhotoWorld | null = null;
@@ -48,10 +50,9 @@ export class WorldRenderer {
   private terrainY = 0;
   private terrainInit = false;
   private elevRequested = new Set<string>();
-  private lastCarWorld: WorldPoint | null = null;
+  private lastCarWorld: GroundPoint | null = null;
   private lastCarElev: number | null = null;
   private lastElevCellKey = '';
-  private anchor: WorldPoint;
   private chunkGroups = new Map<string, THREE.Group>();
   private fetchQueue: { cx: number; cy: number }[] = [];
   private queuedKeys = new Set<string>();
@@ -65,10 +66,12 @@ export class WorldRenderer {
     private container: HTMLElement,
     quality: QualitySettings,
     private camera: THREE.PerspectiveCamera,
-    anchor: WorldPoint,
+    frame: GeoFrame,
   ) {
     this.quality = quality;
-    this.anchor = anchor;
+    this.frame = frame;
+    this.store = new OsmStore(frame);
+    this.elevation.setFrame(frame);
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.05;
@@ -76,7 +79,9 @@ export class WorldRenderer {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.container.appendChild(this.renderer.domElement);
     this.scene.background = this.bgColor;
-    this.gameFog = new THREE.Fog(0xc7dbe9, 260, 1400);
+    // B7-lite (08 2.4): fog far ~1.5x streamed coverage in true metres, so
+    // the chunk-grid edge stays hidden at the new 300 m true cell size.
+    this.gameFog = new THREE.Fog(0xc7dbe9, 260, WorldRenderer.fogFarFor(quality));
     this.scene.fog = this.gameFog;
 
     this.hemi = new THREE.HemisphereLight(0xbfd9ff, 0x8a7f66, 0.75);
@@ -157,7 +162,7 @@ export class WorldRenderer {
   }
 
   /** Raw DEM terrain height at a world point, or null if not loaded. */
-  heightAtGame(w: WorldPoint): number | null {
+  heightAtGame(w: GroundPoint): number | null {
     return this.elevation.heightAt(w);
   }
 
@@ -167,7 +172,7 @@ export class WorldRenderer {
    * the median (rejects single rooftop spikes) then average with the centre.
    * GAME chunks use this so roads/buildings don't ride roof bumps.
    */
-  terrainHeightAt(w: WorldPoint): number | null {
+  terrainHeightAt(w: GroundPoint): number | null {
     // Broad 24-point ring (r = 16m and 30m) + centre. The DEM is a DSM, so in
     // dense areas most taps hit roofs; the 20th percentile approximates the
     // street-level ground better than a median. Away from buildings the
@@ -197,7 +202,7 @@ export class WorldRenderer {
    * GAME: DEM height (fallback: player's smoothed terrain height).
    * PHOTO: player's photo ground offset + DEM height relative to the car.
    */
-  agentHeightAt(w: WorldPoint): number {
+  agentHeightAt(w: GroundPoint): number {
     const h = this.terrainHeightAt(w);
     if (this.mode === 'game') return h ?? this.terrainY;
     if (h !== null && this.lastCarElev !== null) return this.photoGroundY + (h - this.lastCarElev);
@@ -231,19 +236,19 @@ export class WorldRenderer {
     for (const group of this.chunkGroups.values()) group.visible = false;
     this.scene.fog = this.photoFog;
     if (!this.photo) {
-      this.photo = new PhotoWorld(this.scene, this.camera, this.renderer, this.anchor, {
+      this.photo = new PhotoWorld(this.scene, this.camera, this.renderer, this.frame, {
         onReady: () => this.onPhotoReady?.(),
         onError: (msg) => this.onPhotoError?.(msg),
         onAttribution: (text) => this.onPhotoAttribution?.(text),
       });
     }
-    const ok = await this.photo.start(apiKey, this.anchor);
+    const ok = await this.photo.start(apiKey, this.frame);
     if (!ok || this.mode !== 'photo') {
       if (this.mode === 'photo') applyGameVisuals();
       return false;
     }
     this.photo.setEnabled(true);
-    this.photo.setAnchor(this.anchor);
+    this.photo.setAnchor(this.frame);
     return true;
   }
 
@@ -255,20 +260,28 @@ export class WorldRenderer {
     this.scene.add(obj);
   }
 
-  get anchorWorld(): WorldPoint {
-    return this.anchor;
+  /** Anchor ground point of the current frame (always the origin). */
+  get anchorGround(): GroundPoint {
+    return this.frame.anchorGround;
   }
 
-  localPos(w: WorldPoint): THREE.Vector3 {
-    return new THREE.Vector3(w.x - this.anchor.x, this.groundY, -(w.y - this.anchor.y));
+  localPos(w: GroundPoint): THREE.Vector3 {
+    const s = this.frame.sceneLocalFromGround(w);
+    return new THREE.Vector3(s.x, this.groundY, s.z);
   }
 
-  worldFromLocal(v: THREE.Vector3): WorldPoint {
-    return { x: this.anchor.x + v.x, y: this.anchor.y - v.z };
+  worldFromLocal(v: THREE.Vector3): GroundPoint {
+    return this.frame.groundFromSceneLocal(v.x, v.z);
+  }
+
+  /** B7-lite fog distance: ~1.5x the true-metre streamed coverage. */
+  private static fogFarFor(q: QualitySettings): number {
+    return Math.round(1.5 * (q.chunkRadiusCells + 0.5) * CELL_SIZE);
   }
 
   applyQuality(q: QualitySettings) {
     this.quality = q;
+    this.gameFog.far = WorldRenderer.fogFarFor(q);
     this.applyPixelRatio();
     this.renderer.shadowMap.enabled = q.shadows;
     this.sun.castShadow = q.shadows;
@@ -299,9 +312,11 @@ export class WorldRenderer {
   }
 
   private addChunk(data: ChunkData) {
+    // Stale-epoch results (assembled before a travel/rebase) never build.
+    if (data.frameEpoch !== undefined && data.frameEpoch !== this.frame.epoch) return;
     const key = OsmStore.cellKey(data.cellX, data.cellY);
     if (this.chunkGroups.has(key)) return;
-    const group = buildChunk(data, this.anchor, this.quality.treeDensity, (w) => this.terrainHeightAt(w));
+    const group = buildChunk(data, this.frame.anchorGround, this.quality.treeDensity, (w) => this.terrainHeightAt(w));
     group.visible = this.mode === 'game';
     this.chunkGroups.set(key, group);
     this.scene.add(group);
@@ -329,6 +344,7 @@ export class WorldRenderer {
     if (!this.traffic) {
       this.traffic = new TrafficManager({
         store: this.store,
+        getFrame: () => this.frame,
         toLocal: (w) => this.localPos(w),
         heightAt: (w) => this.agentHeightAt(w),
         add: (o) => this.scene.add(o),
@@ -347,8 +363,8 @@ export class WorldRenderer {
   }
 
   /** Local-solar-time sky: sun direction/intensity, background + fog colours. */
-  private updateSky(carWorld: WorldPoint, carLocal: THREE.Vector3) {
-    const { lng, lat } = worldToLngLat(carWorld);
+  private updateSky(carWorld: GroundPoint, carLocal: THREE.Vector3) {
+    const { lng, lat } = this.frame.lngLatFromGround(carWorld);
     const now = new Date();
     const utcH = now.getUTCHours() + now.getUTCMinutes() / 60 + now.getUTCSeconds() / 3600;
     const localH = this.localHourOverride ?? (((utcH + lng / 15) % 24) + 24) % 24;
@@ -389,7 +405,7 @@ export class WorldRenderer {
     }
   }
 
-  private cellsAround(w: WorldPoint, radius: number): { cx: number; cy: number; d: number }[] {
+  private cellsAround(w: GroundPoint, radius: number): { cx: number; cy: number; d: number }[] {
     const { cx, cy } = OsmStore.cellOf(w);
     const out: { cx: number; cy: number; d: number }[] = [];
     for (let dy = -radius; dy <= radius; dy++) {
@@ -418,7 +434,7 @@ export class WorldRenderer {
   }
 
   /** Fetch + build cells around a point, centre first (used on boot/travel). */
-  async ensureArea(w: WorldPoint, radiusCells = 1): Promise<void> {
+  async ensureArea(w: GroundPoint, radiusCells = 1): Promise<void> {
     const cells = this.cellsAround(w, radiusCells);
     // centre cell awaited; the rest fetch in parallel batches of 3
     const first = cells[0];
@@ -434,27 +450,37 @@ export class WorldRenderer {
     }
   }
 
-  /** Re-anchor the scene origin (long-distance travel). Keeps cached OSM data. */
-  setAnchor(w: WorldPoint) {
-    this.anchor = w;
+  /**
+   * Rebase onto a new GeoFrame (travel/teleport). Old-frame cells, meshes and
+   * pending builds are discarded (their ground coordinates are meaningless in
+   * the new frame); the tile-byte and DEM caches are global-keyed and kept.
+   */
+  rebase(frame: GeoFrame) {
+    this.frame = frame;
+    this.store.setFrame(frame);
+    this.elevation.setFrame(frame);
     for (const group of this.chunkGroups.values()) {
       this.scene.remove(group);
       this.disposeGroup(group);
     }
     this.chunkGroups.clear();
     this.pendingBuild = [];
+    this.fetchQueue = [];
+    this.queuedKeys.clear();
     this.elevRequested.clear();
-    const h = this.elevation.heightAt(w);
+    this.lastElevCellKey = '';
+    this.lastCarWorld = null;
+    const h = this.elevation.heightAt(frame.anchorGround);
     if (h !== null) {
       this.terrainY = h;
       this.terrainInit = true;
     } else {
       this.terrainInit = false;
     }
-    this.photo?.setAnchor(w);
+    this.photo?.setAnchor(frame);
   }
 
-  update(carWorld: WorldPoint, carLocal: THREE.Vector3, headingDeg = 0, dt = 0.016) {
+  update(carWorld: GroundPoint, carLocal: THREE.Vector3, headingDeg = 0, dt = 0.016) {
     const { cx, cy } = OsmStore.cellOf(carWorld);
     const r = this.quality.chunkRadiusCells;
 
@@ -525,8 +551,9 @@ export class WorldRenderer {
     const snapX = Math.round(carLocal.x / 90) * 90;
     const snapZ = Math.round(carLocal.z / 90) * 90;
     this.bigGround.position.set(snapX, this.groundY - 0.35, snapZ);
-    const wx = this.anchor.x + snapX;
-    const wy = this.anchor.y - snapZ;
+    // Ground coords of the fallback plane centre (scene origin = anchor).
+    const wx = this.frame.anchorGround.x + snapX;
+    const wy = this.frame.anchorGround.y - snapZ;
     const frac = (v: number) => ((v % 1) + 1) % 1;
     this.bigGroundTex.offset.set(frac(wx / 18), frac(wy / 18));
 

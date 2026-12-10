@@ -4,7 +4,7 @@ import * as maplibregl from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 maplibregl.setWorkerUrl(workerUrl);
 import { CARS, PAINT_COLORS, PRESET_CITIES, STYLE_URL, DEFAULT_POSITION, resolveGoogleMapsApiKey, type CarDef, type RenderMode } from './config';
-import { lngLatToWorld, worldToLngLat, normalizeHeading, normalizeLng, type WorldPoint } from './geo';
+import { GeoFrame, normalizeHeading, normalizeLng, type GroundPoint } from './geo';
 import { Input } from './input';
 import { EngineAudio } from './audio';
 import { searchPlaces, type Place } from './search';
@@ -51,10 +51,13 @@ function initialPosition() {
 }
 
 const startPos = initialPosition();
-const startWorld = lngLatToWorld(startPos.lng, startPos.lat);
+// One true-metre ground frame per boot/travel (08 section 2.3). Persistence
+// and URL hashes stay lng/lat, so old saves keep working unchanged.
+let frameEpoch = 1;
+let frame = new GeoFrame(startPos.lng, startPos.lat, frameEpoch);
 
 const physics = new VehiclePhysics(
-  startWorld,
+  frame.anchorGround,
   normalizeHeading(startPos.heading),
   (params.get('roadlock') ?? localStorage.getItem('md_roadlock') ?? '1') !== '0',
 );
@@ -79,7 +82,7 @@ function carDefById(id: string): CarDef {
   return CARS.find((c) => c.id === id) ?? CARS[0];
 }
 function currentLngLat() {
-  return worldToLngLat(physics.world);
+  return frame.lngLatFromGround(physics.world);
 }
 
 // ---------------------------------------------------------------- dom refs
@@ -117,7 +120,7 @@ const camController = new CameraController(1);
   const camParam = params.get('cam');
   if (camParam && (CAM_MODES as string[]).includes(camParam)) camController.mode = camParam as typeof camController.mode;
 }
-const world = new WorldRenderer(gameEl, quality, camController.camera, startWorld);
+const world = new WorldRenderer(gameEl, quality, camController.camera, frame);
 const store = world.store;
 const carModel = new CarModel();
 world.add(carModel.group);
@@ -212,7 +215,7 @@ function snapNow(alignHeading: boolean) {
   const { lng, lat } = currentLngLat();
   const s = store.snapToRoad(lng, lat, physics.headingDeg);
   if (!s) return false;
-  physics.world = lngLatToWorld(s.lng, s.lat);
+  physics.world = { ...s.ground };
   if (alignHeading || !params.get('heading')) physics.headingDeg = s.headingDeg;
   return true;
 }
@@ -227,7 +230,7 @@ void (async () => {
   const areaReady = world.ensureArea(physics.world, 0); // centre cell first; neighbours backfill below
   await Promise.allSettled([carReady, areaReady]);
   snapNow(false);
-  camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, world.anchorWorld);
+  camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, frame);
   finishLoading();
   void world.ensureArea(physics.world, quality.chunkRadiusCells);
 })();
@@ -250,7 +253,7 @@ function persist(force = false) {
   } catch { /* file:// etc */ }
 }
 
-let geoCenter: WorldPoint | null = null;
+let geoCenter: GroundPoint | null = null;
 let lastRoadName = '';
 let lastPlaceName = '';
 async function updatePlaceName(force = false) {
@@ -285,13 +288,17 @@ async function updatePlaceName(force = false) {
 // ---------------------------------------------------------------- travel
 async function travelTo(lng: number, lat: number, headingDeg?: number, label?: string) {
   toast(label ? `Driving in ${label}` : 'Travelling…');
-  physics.world = lngLatToWorld(normalizeLng(lng), lat);
+  // New frame for the destination; epoch bump discards any stale async work.
+  frameEpoch += 1;
+  frame = new GeoFrame(normalizeLng(lng), lat, frameEpoch);
+  physics.world = { ...frame.anchorGround };
   if (headingDeg !== undefined) physics.headingDeg = normalizeHeading(headingDeg);
   physics.speedMs = 0;
-  world.setAnchor(physics.world);
+  world.rebase(frame);
+  geoCenter = null;
   await world.ensureArea(physics.world, 1);
   snapNow(true);
-  camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, world.anchorWorld);
+  camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, frame);
   persist(true);
   void updatePlaceName(true);
   if (label) toast(`Driving in ${label}`);
@@ -524,7 +531,7 @@ $('btnLocate').addEventListener('click', () => {
 const CAM_LABELS: Record<string, string> = { chase: 'GTA driving camera', top: 'Top-down map camera', low: 'Low street camera' };
 function cycleCamera() {
   const mode = camController.cycle();
-  camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, world.anchorWorld);
+  camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, frame);
   persist(true);
   toast(CAM_LABELS[mode]);
 }
@@ -658,8 +665,8 @@ const STEP = 1 / 120;
 let minimapTimer = 0;
 let persistTimer = 0;
 
-function frame(now: number) {
-  requestAnimationFrame(frame);
+function mainLoop(now: number) {
+  requestAnimationFrame(mainLoop);
   fpsFrames++;
   if (now - fpsLast >= 500) {
     fps = (fpsFrames * 1000) / (now - fpsLast);
@@ -700,7 +707,7 @@ function frame(now: number) {
   carModel.updateVisual(dt, physics.speedMs, physics.steerVis);
 
   world.update(physics.world, carLocal, physics.headingDeg, dt);
-  camController.update(dt, carLocal, physics.headingDeg, physics.speedMs, store, world.anchorWorld);
+  camController.update(dt, carLocal, physics.headingDeg, physics.speedMs, store, frame);
   world.render();
 
   audio.update(
@@ -758,7 +765,11 @@ interface MapDriveDebug {
   setRoadLock: (v: boolean) => setRoadLock(v),
   setRenderMode: (mode: RenderMode) => setRenderMode(mode),
   state: () => ({
+    // `world` kept for back-compat with existing probes; it is now the
+    // anchor-local ground point (true metres). Prefer `ground` + `frame`.
     world: physics.world,
+    ground: physics.world,
+    frame: { epoch: frame.epoch, anchorLng: frame.anchorLng, anchorLat: frame.anchorLat },
     headingDeg: physics.headingDeg,
     speedMs: physics.speedMs,
     steerVis: physics.steerVis,
@@ -789,4 +800,4 @@ if (params.get('garage') === '1') {
   buildGarage();
   openModal('garageModal');
 }
-requestAnimationFrame(frame);
+requestAnimationFrame(mainLoop);

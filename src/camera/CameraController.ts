@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { dampFactor, type WorldPoint } from '../geo';
+import { dampFactor, type GeoFrame } from '../geo';
 import type { OsmStore } from '../map-data/osm';
 
 export type CamMode = 'chase' | 'low' | 'top';
@@ -36,7 +36,7 @@ export class CameraController {
     headingDeg: number,
     speedMs: number,
     store: OsmStore,
-    anchor: WorldPoint,
+    frame: GeoFrame,
   ): { pos: THREE.Vector3; fov: number } {
     const hRad = THREE.MathUtils.degToRad(headingDeg);
     const fx = Math.sin(hRad);
@@ -62,7 +62,8 @@ export class CameraController {
       for (let lift = 0; lift <= 24; lift += 3) {
         const cand = desired.clone();
         cand.y += lift;
-        const w: WorldPoint = { x: anchor.x + cand.x, y: anchor.y - cand.z };
+        // Local (scene origin = frame anchor) -> ground, through the frame.
+        const w = frame.groundFromSceneLocal(cand.x, cand.z);
         if (!store.insideBuilding(w)) {
           desired.copy(cand);
           break;
@@ -89,9 +90,9 @@ export class CameraController {
     headingDeg: number,
     speedMs: number,
     store: OsmStore,
-    anchor: WorldPoint,
+    frame: GeoFrame,
   ) {
-    const { pos, fov } = this.desiredPosition(carPos, headingDeg, speedMs, store, anchor);
+    const { pos, fov } = this.desiredPosition(carPos, headingDeg, speedMs, store, frame);
     this.pos.copy(pos);
     this.look.copy(this.lookTarget(carPos, headingDeg));
     this.camera.fov = fov;
@@ -105,11 +106,11 @@ export class CameraController {
     headingDeg: number,
     speedMs: number,
     store: OsmStore,
-    anchor: WorldPoint,
+    frame: GeoFrame,
   ) {
-    const { pos: desired, fov: fovTarget } = this.desiredPosition(carPos, headingDeg, speedMs, store, anchor);
+    const { pos: desired, fov: fovTarget } = this.desiredPosition(carPos, headingDeg, speedMs, store, frame);
 
-    if (!this.initialized) this.snapTo(carPos, headingDeg, speedMs, store, anchor);
+    if (!this.initialized) this.snapTo(carPos, headingDeg, speedMs, store, frame);
     const kp = 1 - Math.exp(-dt * 5);
     this.pos.lerp(desired, kp);
 

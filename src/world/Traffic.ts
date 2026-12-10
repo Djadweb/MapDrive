@@ -1,7 +1,7 @@
 // Ambient traffic agents driving on the OSM road graph.
 //
 // Conventions (shared with main.ts / the player car):
-// - World physics in Web-Mercator metres (x east, y north). headingDeg 0=north,
+// - World physics in ground metres (anchor-local true metres, x east, y north). headingDeg 0=north,
 //   90=east; a moving object's THREE rotation.y = Math.PI - headingRad.
 // - Mesh front is +Z. Right-hand traffic by default: agent offset to the
 //   right of its travel direction; left-hand countries offset to the left.
@@ -11,14 +11,16 @@
 
 import * as THREE from 'three';
 import type { OsmStore, RoadSeg } from '../map-data/osm';
-import { worldToLngLat, type WorldPoint } from '../geo';
+import type { GeoFrame, GroundPoint } from '../geo';
 
 export interface TrafficDeps {
   store: OsmStore;
+  /** Current ground frame (changes on travel; read fresh each update). */
+  getFrame: () => GeoFrame;
   /** World -> game-local. Includes the PLAYER's ground height: override Y. */
-  toLocal: (w: WorldPoint) => THREE.Vector3;
+  toLocal: (w: GroundPoint) => THREE.Vector3;
   /** Terrain/photo height approx for agents, in local-frame Y metres. */
-  heightAt: (w: WorldPoint) => number;
+  heightAt: (w: GroundPoint) => number;
   /** Add an object to the scene. */
   add: (o: THREE.Object3D) => void;
 }
@@ -192,7 +194,7 @@ export class TrafficManager {
     for (const m of mats) m.dispose();
   }
 
-  update(dt: number, carWorld: WorldPoint, _carHeadingDeg: number): void {
+  update(dt: number, carWorld: GroundPoint, _carHeadingDeg: number): void {
     if (this.disposed || !this.enabled || dt <= 0) return;
 
     const segs = this.deps.store.allRoadSegments();
@@ -203,7 +205,7 @@ export class TrafficManager {
     }
     if (segs.length === 0) return;
 
-    const ll = worldToLngLat(carWorld);
+    const ll = this.deps.getFrame().lngLatFromGround(carWorld);
     this.leftHandTraffic = isLeftHandTraffic(ll.lng, ll.lat);
 
     this.spawnTimer -= dt;
@@ -429,7 +431,7 @@ export class TrafficManager {
     return this.frameFor(agent.seg, agent.t, agent.dirSign, agent.length);
   }
 
-  private trySpawn(carWorld: WorldPoint): void {
+  private trySpawn(carWorld: GroundPoint): void {
     const segs = this.segsRef;
     if (!segs || segs.length === 0) return;
     const agent = this.pool.find((a) => !a.active);
@@ -531,7 +533,7 @@ export class TrafficManager {
     return false;
   }
 
-  private stepAgent(agent: Agent, dt: number, carWorld: WorldPoint): void {
+  private stepAgent(agent: Agent, dt: number, carWorld: GroundPoint): void {
     const frame = this.agentFrame(agent);
     if (!frame || !agent.seg) {
       this.deactivate(agent);
@@ -604,7 +606,7 @@ export class TrafficManager {
       }
     }
 
-    const worldPos: WorldPoint = { x: moved.x, y: moved.y };
+    const worldPos: GroundPoint = { x: moved.x, y: moved.y };
     agent.mesh.position.copy(this.deps.toLocal(worldPos));
     agent.mesh.position.y = this.deps.heightAt(worldPos);
     const headingRad = Math.atan2(moved.ux, moved.uy); // compass: 0 north, +90deg east

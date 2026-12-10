@@ -7,13 +7,13 @@
 //
 // Pure geo + DOM canvas APIs only — no three.js.
 
-import { clamp, worldToLngLat, type WorldPoint } from '../geo';
+import { clamp, type GeoFrame, type GroundPoint } from '../geo';
 
 const TILE_URL_TEMPLATE =
   'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
 const DEFAULT_ZOOM = 14; // ~2.4 km tile at the equator, ~9.5 m/px
 const MAX_CACHED_TILES = 40;
-const CELL_SIZE = 300; // metres, mirrors CELL_SIZE in ../map-data/osm
+const CELL_SIZE = 300; // true metres, mirrors CELL_SIZE in ../map-data/osm
 const CELL_MARGIN = 160; // metres beyond the cell fetched by ensureCell
 const MAX_LAT = 85.05112878; // Web-Mercator latitude limit
 const MAX_ZOOM = 22;
@@ -30,15 +30,16 @@ export function terrariumElevation(r: number, g: number, b: number): number {
 }
 
 /**
- * Fractional slippy-map tile coordinates of a world point at `zoom`:
+ * Fractional slippy-map tile coordinates of a lng/lat at `zoom`:
  * fx = (lng+180)/360 * 2^z, fy from the Mercator latitude formula.
  * Range is ~[0, 2^z]; fx may equal 2^z at lng = 180 (callers wrap tile x).
+ * This is tile-boundary math (Mercator), kept inside elevation/osm/geo.
  */
-export function worldToTileFraction(
-  w: WorldPoint,
+export function lngLatToTileFraction(
+  lng: number,
+  lat: number,
   zoom: number,
 ): { fx: number; fy: number } {
-  const { lng, lat } = worldToLngLat(w);
   const n = Math.pow(2, zoom);
   const fx = ((lng + 180) / 360) * n;
   const clampedLat = clamp(lat, -MAX_LAT, MAX_LAT);
@@ -46,6 +47,16 @@ export function worldToTileFraction(
   const fy =
     ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
   return { fx, fy };
+}
+
+/** Fractional tile coordinates of a ground point, through its frame. */
+export function groundToTileFraction(
+  frame: GeoFrame,
+  w: GroundPoint,
+  zoom: number,
+): { fx: number; fy: number } {
+  const { lng, lat } = frame.lngLatFromGround(w);
+  return lngLatToTileFraction(lng, lat, zoom);
 }
 
 function elevationAt(
@@ -170,11 +181,24 @@ export class ElevationSampler {
   readonly zoom: number;
   private readonly tiles = new Map<string, TileData>();
   private readonly pending = new Map<string, Promise<TileData | null>>();
+  /** Current ground frame; ground points are converted through it. Tiles are
+   *  keyed by z/x/y and survive a frame change (global-keyed, 08 2.3 rule 3). */
+  private frame: GeoFrame | null = null;
 
-  constructor(zoom = DEFAULT_ZOOM) {
+  constructor(zoom = DEFAULT_ZOOM, frame?: GeoFrame) {
     this.zoom = Number.isFinite(zoom)
       ? clamp(Math.floor(zoom), 0, MAX_ZOOM)
       : DEFAULT_ZOOM;
+    this.frame = frame ?? null;
+  }
+
+  setFrame(frame: GeoFrame) {
+    this.frame = frame;
+  }
+
+  private requireFrame(): GeoFrame {
+    if (!this.frame) throw new Error('ElevationSampler used before setFrame()');
+    return this.frame;
   }
 
   /**
@@ -187,10 +211,11 @@ export class ElevationSampler {
     const x1 = (cx + 1) * CELL_SIZE + CELL_MARGIN;
     const y0 = cy * CELL_SIZE - CELL_MARGIN;
     const y1 = (cy + 1) * CELL_SIZE + CELL_MARGIN;
-    // SW/NE corners suffice: lng grows monotonically with world x and lat
-    // with world y (Mercator), aside from the antimeridian wrap handled below.
-    const sw = worldToTileFraction({ x: x0, y: y0 }, this.zoom);
-    const ne = worldToTileFraction({ x: x1, y: y1 }, this.zoom);
+    // SW/NE corners suffice locally: lng grows with ground x and lat with
+    // ground y, aside from the antimeridian wrap handled below.
+    const frame = this.requireFrame();
+    const sw = groundToTileFraction(frame, { x: x0, y: y0 }, this.zoom);
+    const ne = groundToTileFraction(frame, { x: x1, y: y1 }, this.zoom);
     const n = Math.pow(2, this.zoom);
     let txStart = Math.floor(sw.fx);
     let txEnd = Math.floor(ne.fx);
@@ -209,8 +234,8 @@ export class ElevationSampler {
   }
 
   /** Fetch the tile containing w (no-op if loaded/in-flight). */
-  async ensureWorld(w: WorldPoint): Promise<boolean> {
-    const { fx, fy } = worldToTileFraction(w, this.zoom);
+  async ensureWorld(w: GroundPoint): Promise<boolean> {
+    const { fx, fy } = groundToTileFraction(this.requireFrame(), w, this.zoom);
     const n = Math.pow(2, this.zoom);
     const tx = wrapTileX(Math.floor(fx), n);
     const ty = clamp(Math.floor(fy), 0, n - 1);
@@ -224,8 +249,9 @@ export class ElevationSampler {
    * than blending with the neighbouring tile (acceptable for v1; the 160m
    * margin in ensureCell keeps cell interiors away from most edges).
    */
-  heightAt(w: WorldPoint): number | null {
-    const { fx, fy } = worldToTileFraction(w, this.zoom);
+  heightAt(w: GroundPoint): number | null {
+    if (!this.frame) return null; // no frame yet: degrade to "no grade", never crash
+    const { fx, fy } = groundToTileFraction(this.frame, w, this.zoom);
     const n = Math.pow(2, this.zoom);
     const txRaw = Math.floor(fx);
     const tyRaw = Math.floor(fy);
@@ -241,7 +267,7 @@ export class ElevationSampler {
   }
 
   /** True if heightAt(w) would return a number. */
-  has(w: WorldPoint): boolean {
+  has(w: GroundPoint): boolean {
     return this.heightAt(w) !== null;
   }
 

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { WorldPoint } from '../geo';
+import type { GroundPoint } from '../geo';
 import type { OsmStore, PlaceLabel, RoadSeg } from '../map-data/osm';
 
 /**
@@ -11,8 +11,8 @@ import type { OsmStore, PlaceLabel, RoadSeg } from '../map-data/osm';
  */
 export interface PlaceLabelDeps {
   store: OsmStore;
-  toLocal: (w: WorldPoint) => THREE.Vector3;
-  heightAt: (w: WorldPoint) => number;
+  toLocal: (w: GroundPoint) => THREE.Vector3;
+  heightAt: (w: GroundPoint) => number;
   add: (o: THREE.Object3D) => void;
 }
 
@@ -96,13 +96,13 @@ const POI_SKIP_CLS = new Set([
 interface SelectedLabel {
   kind: LabelKind;
   name: string;
-  point: WorldPoint;
+  point: GroundPoint;
   dist: number;
 }
 
 interface RoadCandidate {
   name: string;
-  point: WorldPoint;
+  point: GroundPoint;
   dist: number;
 }
 
@@ -113,7 +113,7 @@ function displayName(name: string): string {
 
 /** Closest point on segment (a, b) to `p`, with the clamped parameter. */
 function closestOnSegment(
-  p: WorldPoint,
+  p: GroundPoint,
   ax: number,
   ay: number,
   bx: number,
@@ -160,7 +160,7 @@ export class PlaceLabels {
   private disposed = false;
   /** Seconds since the last selection check; starts at +Infinity to force a first check. */
   private sinceCheck = Number.POSITIVE_INFINITY;
-  private lastPoint: WorldPoint | null = null;
+  private lastPoint: GroundPoint | null = null;
   private lastSegs: RoadSeg[] | null = null;
   private lastSegCount = -1;
   private lastSignature: string | null = null;
@@ -174,9 +174,9 @@ export class PlaceLabels {
   /**
    * Advance throttling and rebuild labels if needed.
    * @param dt seconds since the previous call (used for the ~0.4 s check throttle)
-   * @param carWorld car position in Web-Mercator metres
+   * @param carWorld car position in ground (true, anchor-local) metres
    */
-  update(dt: number, carWorld: WorldPoint): void {
+  update(dt: number, carWorld: GroundPoint): void {
     if (this.disposed || !this.enabled) return;
     const step = Number.isFinite(dt) && dt > 0 ? dt : 0;
     this.sinceCheck += step;
@@ -202,7 +202,7 @@ export class PlaceLabels {
     this.group.removeFromParent();
   }
 
-  private maybeRebuild(carWorld: WorldPoint): void {
+  private maybeRebuild(carWorld: GroundPoint): void {
     const segs = this.deps.store.allRoadSegments();
     const dataChanged = segs !== this.lastSegs || segs.length !== this.lastSegCount;
     const movedFar =
@@ -225,7 +225,7 @@ export class PlaceLabels {
     this.rebuild(selection);
   }
 
-  private select(carWorld: WorldPoint, segs: RoadSeg[]): SelectedLabel[] {
+  private select(carWorld: GroundPoint, segs: RoadSeg[]): SelectedLabel[] {
     const roads = this.selectRoads(carWorld, segs);
 
     // One nearest-first query covers both place (<=400 m) and POI (<=130 m).
@@ -263,7 +263,7 @@ export class PlaceLabels {
     return out;
   }
 
-  private selectRoads(carWorld: WorldPoint, segs: RoadSeg[]): SelectedLabel[] {
+  private selectRoads(carWorld: GroundPoint, segs: RoadSeg[]): SelectedLabel[] {
     const radiusSq = ROAD_RADIUS_M * ROAD_RADIUS_M;
     const byName = new Map<string, RoadCandidate>();
     for (const seg of segs) {

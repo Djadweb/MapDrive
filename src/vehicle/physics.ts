@@ -1,4 +1,4 @@
-import { clamp, normalizeHeading, type WorldPoint } from '../geo';
+import { clamp, normalizeHeading, type GroundPoint } from '../geo';
 import type { OsmStore } from '../map-data/osm';
 import type { InputState } from '../input';
 
@@ -12,7 +12,7 @@ const TOP_REVERSE = -14;
  * road-lock enforced against OsmStore data via enforceMovement().
  */
 export class VehiclePhysics {
-  world: WorldPoint;
+  world: GroundPoint;
   headingDeg: number;
   speedMs = 0;
   steerVis = 0;
@@ -20,7 +20,7 @@ export class VehiclePhysics {
   surfaceCap = TOP_SPEED;
   roadLock: boolean;
 
-  constructor(world: WorldPoint, headingDeg: number, roadLock = true) {
+  constructor(world: GroundPoint, headingDeg: number, roadLock = true) {
     this.world = world;
     this.headingDeg = normalizeHeading(headingDeg);
     this.roadLock = roadLock;
@@ -31,9 +31,9 @@ export class VehiclePhysics {
     input: InputState,
     store: OsmStore,
     demo: boolean,
-    heightAt?: (w: WorldPoint) => number | null,
+    heightAt?: (w: GroundPoint) => number | null,
   ) {
-    const prev: WorldPoint = { ...this.world };
+    const prev: GroundPoint = { ...this.world };
     const steerTarget = (input.right ? 1 : 0) - (input.left ? 1 : 0);
     this.steerVis += clamp(steerTarget - this.steerVis, -dt * 7, dt * 7);
 
@@ -93,19 +93,17 @@ export class VehiclePhysics {
     const hRad = (this.headingDeg * Math.PI) / 180;
     this.world.x += Math.sin(hRad) * this.speedMs * dt;
     this.world.y += Math.cos(hRad) * this.speedMs * dt;
-    const WORLD_W = 2 * Math.PI * 6378137;
-    if (this.world.x > WORLD_W / 2) this.world.x -= WORLD_W;
-    if (this.world.x < -WORLD_W / 2) this.world.x += WORLD_W;
-    this.world.y = clamp(this.world.y, -12000000, 12000000);
+    // Ground coordinates are anchor-local true metres: no Mercator world
+    // wrap/clamp (08 section 4). Travel/teleport resets the frame instead.
 
     this.enforceMovement(prev, store);
   }
 
-  private check(w: WorldPoint, store: OsmStore): { blocked: boolean; onRoad: boolean } {
+  private check(w: GroundPoint, store: OsmStore): { blocked: boolean; onRoad: boolean } {
     return { blocked: store.insideBuilding(w), onRoad: store.isNearRoad(w) };
   }
 
-  private enforceMovement(prev: WorldPoint, store: OsmStore) {
+  private enforceMovement(prev: GroundPoint, store: OsmStore) {
     const cand = this.world;
     const dx = cand.x - prev.x;
     const dy = cand.y - prev.y;
@@ -115,10 +113,10 @@ export class VehiclePhysics {
     const isBlocked = (r: { blocked: boolean; onRoad: boolean }) =>
       r.blocked || (this.roadLock && !r.onRoad);
     if (!isBlocked(res)) return;
-    const slideX: WorldPoint = { x: cand.x, y: prev.y };
+    const slideX: GroundPoint = { x: cand.x, y: prev.y };
     const rx = this.check(slideX, store);
     if (!isBlocked(rx)) { this.world = slideX; this.onRoad = rx.onRoad; return; }
-    const slideY: WorldPoint = { x: prev.x, y: cand.y };
+    const slideY: GroundPoint = { x: prev.x, y: cand.y };
     const ry = this.check(slideY, store);
     if (!isBlocked(ry)) { this.world = slideY; this.onRoad = ry.onRoad; return; }
     this.world = { ...prev };

@@ -1,5 +1,5 @@
 import type { OsmStore } from '../map-data/osm';
-import type { WorldPoint } from '../geo';
+import type { GroundPoint } from '../geo';
 
 /**
  * Rotating 2D-canvas minimap drawn from the OSM chunk data already loaded
@@ -20,7 +20,7 @@ export class Minimap {
     this.ctx = g;
   }
 
-  draw(car: WorldPoint, headingDeg: number, fps: number) {
+  draw(car: GroundPoint, headingDeg: number, fps: number) {
     const g = this.ctx;
     const W = this.canvas.width;
     const H = this.canvas.height;

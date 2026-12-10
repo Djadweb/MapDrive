@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { TilesRenderer } from '3d-tiles-renderer/three';
-import { worldToLngLat, type WorldPoint } from '../geo';
+import type { GeoFrame, GroundPoint } from '../geo';
 
 export type PhotoStatus = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -69,7 +69,8 @@ export class PhotoWorld {
 
   private tiles: TilesRenderer | null = null;
   private apiKey = '';
-  private anchorWorld: WorldPoint;
+  /** Current ground frame; its anchor lng/lat drives the ENU matrix (1:1). */
+  private frame: GeoFrame;
   private callbacks: PhotoCallbacks;
 
   private aligned = false;
@@ -79,7 +80,7 @@ export class PhotoWorld {
   private lastAlignTry = 0;
   private anchorDem: number | null = null;
   private targetOffsetY = 0;
-  private lastDemSample: WorldPoint | null = null;
+  private lastDemSample: GroundPoint | null = null;
   private demInFlight = false;
 
   private attributionTimer = 0;
@@ -93,16 +94,16 @@ export class PhotoWorld {
     private scene: THREE.Scene,
     private camera: THREE.PerspectiveCamera,
     private renderer: THREE.WebGLRenderer,
-    anchorWorld: WorldPoint,
+    frame: GeoFrame,
     callbacks: PhotoCallbacks,
   ) {
-    this.anchorWorld = anchorWorld;
+    this.frame = frame;
     this.callbacks = callbacks;
   }
 
   /** Create (or reuse) the TilesRenderer and start streaming. Resolves false on failure. */
-  async start(apiKey: string, anchorWorld: WorldPoint): Promise<boolean> {
-    this.anchorWorld = anchorWorld;
+  async start(apiKey: string, frame: GeoFrame): Promise<boolean> {
+    this.frame = frame;
     if (!apiKey.trim()) {
       this.status = 'error';
       this.callbacks.onError?.('PHOTO mode needs a Google Maps API key (see Help ❓).');
@@ -204,12 +205,12 @@ export class PhotoWorld {
     }
   }
 
-  setAnchor(w: WorldPoint) {
-    // Same anchor (e.g. toggling GAME -> PHOTO without travelling): keep the
+  setAnchor(frame: GeoFrame) {
+    // Same frame (e.g. toggling GAME -> PHOTO without travelling): keep the
     // existing alignment/ground shift instead of resetting and waiting for a
     // tiles-load-end that may never fire for already-loaded tiles.
-    if (Math.hypot(w.x - this.anchorWorld.x, w.y - this.anchorWorld.y) < 1) return;
-    this.anchorWorld = w;
+    if (frame.epoch === this.frame.epoch) return;
+    this.frame = frame;
     this.aligned = false;
     this.aligning = false;
     this.alignRetries = 0;
@@ -233,7 +234,7 @@ export class PhotoWorld {
   }
 
   /** Per-frame housekeeping: ground alignment + DEM following + attribution. */
-  update(dt: number, carWorld: WorldPoint, carLocal: THREE.Vector3, headingDeg: number) {
+  update(dt: number, carWorld: GroundPoint, carLocal: THREE.Vector3, headingDeg: number) {
     if (!this.enabled || !this.tiles || this.status === 'error') return;
 
     this.attributionTimer += dt;
@@ -258,7 +259,7 @@ export class PhotoWorld {
       if (moved > 120) {
         this.demInFlight = true;
         void (async () => {
-          const { lng, lat } = worldToLngLat(carWorld);
+          const { lng, lat } = this.frame.lngLatFromGround(carWorld);
           const elev = await fetchElevation(lat, lng);
           this.demInFlight = false;
           if (elev !== null && this.anchorDem !== null && this.enabled) {
@@ -299,7 +300,7 @@ export class PhotoWorld {
 
   private alignToAnchor() {
     if (!this.tiles) return;
-    const { lng, lat } = worldToLngLat(this.anchorWorld);
+    const { lng, lat } = { lng: this.frame.anchorLng, lat: this.frame.anchorLat };
     const m = computePhotoGroupMatrix(this.tiles.ellipsoid, lng, lat);
     const pos = new THREE.Vector3();
     const quat = new THREE.Quaternion();
@@ -311,7 +312,7 @@ export class PhotoWorld {
     this.tiles.group.updateMatrixWorld(true);
   }
 
-  private async alignGround(carWorld: WorldPoint, carLocal: THREE.Vector3, headingDeg: number) {
+  private async alignGround(carWorld: GroundPoint, carLocal: THREE.Vector3, headingDeg: number) {
     if (!this.tiles || this.aligning || this.aligned) return;
     this.aligning = true;
     try {
@@ -363,7 +364,7 @@ export class PhotoWorld {
       this.targetOffsetY = 0;
       this.lastDemSample = { ...carWorld };
 
-      const { lng, lat } = worldToLngLat(carWorld);
+      const { lng, lat } = this.frame.lngLatFromGround(carWorld);
       this.anchorDem = await fetchElevation(lat, lng);
     } catch (err) {
       console.warn('[MapDrive] photo ground alignment failed:', err);
