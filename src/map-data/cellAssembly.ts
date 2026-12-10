@@ -11,6 +11,7 @@ import {
   CELL_SIZE,
   CLASS_WIDTH,
   FETCH_MARGIN,
+  MAX_BUILDING_HEIGHT_M,
   OsmStore,
   type BuildingData,
   type ChunkData,
@@ -56,9 +57,9 @@ export function cellTileRange(frame: GeoFrame, cx: number, cy: number): TileRang
 
 export function parseHeight(tags: Record<string, string>): number {
   const h = parseFloat(tags.height ?? '');
-  if (Number.isFinite(h) && h > 0) return clamp(h, 2.5, 120);
+  if (Number.isFinite(h) && h > 0) return clamp(h, 2.5, MAX_BUILDING_HEIGHT_M);
   const levels = parseInt(tags['building:levels'] ?? '', 10);
-  if (Number.isFinite(levels) && levels > 0) return clamp(levels * 3.1, 3, 120);
+  if (Number.isFinite(levels) && levels > 0) return clamp(levels * 3.1, 3, MAX_BUILDING_HEIGHT_M);
   const kind = (tags.building ?? '').toLowerCase();
   if (kind.includes('house') || kind === 'detached' || kind === 'bungalow') return 6;
   if (kind.includes('apartment') || kind.includes('residential') || kind === 'dormitory') return 12;
@@ -210,9 +211,9 @@ export function assembleCell(
         const rh = parseFloat(String(f.props.render_height ?? ''));
         const lv = parseInt(String(f.props['building:levels'] ?? ''), 10);
         const heightM = Number.isFinite(rh) && rh > 0
-          ? clamp(rh, 2.5, 120)
+          ? clamp(rh, 2.5, MAX_BUILDING_HEIGHT_M)
           : Number.isFinite(lv) && lv > 0
-            ? clamp(lv * 3.1, 3, 120)
+            ? clamp(lv * 3.1, 3, MAX_BUILDING_HEIGHT_M)
             : parseHeight({ building: String(f.props.building ?? f.props.class ?? '') });
         buildings.push({
           id: f.id,

@@ -80,6 +80,8 @@ export interface PlaceLabel {
 // ---------------------------------------------------------------- constants
 export const CELL_SIZE = 300; // true metres (ground frame, 08 section 2.4)
 export const FETCH_MARGIN = 130; // metres beyond the cell included in assembly
+/** Data-sanity cap for junk height tags; tallest slice-city towers are ~240 m. */
+export const MAX_BUILDING_HEIGHT_M = 300;
 
 export const CLASS_WIDTH: Record<string, number> = {
   motorway: 13,
