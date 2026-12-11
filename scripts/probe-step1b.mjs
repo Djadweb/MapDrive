@@ -73,9 +73,10 @@ async function shot(p, file) {
   }
 }
 
-async function loadAnchor(name, lat, lng) {
+async function loadAnchor(name, lat, lng, heading) {
   phaseName = name;
-  await page.goto(`${base}/?lat=${lat}&lng=${lng}&quality=medium&hour=12`, { waitUntil: 'load', timeout: 60000 });
+  const headingParam = heading !== undefined ? `&heading=${heading}` : '';
+  await page.goto(`${base}/?lat=${lat}&lng=${lng}${headingParam}&quality=medium&hour=12`, { waitUntil: 'load', timeout: 60000 });
   await page.waitForFunction(
     () => {
       const el = document.getElementById('loading');
@@ -122,17 +123,21 @@ const paris = await loadAnchor('paris', 48.8566, 2.3522);
 
 // Drive smoke: FIRST attempt only, substep odometer (QA P2a). Hold W until
 // odometer advances >=100 m or 240 s wall-clock (headless game time is slow).
-// F1 follow-up route change (report 21): roadlock is set OFF via the debug
-// bridge for this section. Reason: the Paris boot snap lands at the endpoint
-// of a 23 m service segment and road tolerance ends 10 m ahead of the snap
-// heading, so a W-only straight drive with roadlock ON legitimately blocks
-// at ~10 m now that collision works (pre-F1 it ghosted through). The
-// odometer asserts below are unchanged; roadlock ON/OFF behaviour itself is
-// covered by probe-f1 P2/P3. Roadlock is restored ON after the QT-06 blocks.
+// F1 follow-up route change (report 21): the drive boots at the Foch south
+// carriageway straight (probe-f1 P1 route: 48.8714858,2.2782315 heading
+// 80.5) instead of continuing from the Paris anchor snap. Reason, measured
+// in probe-f1-parisdiag: the Paris snap lands inside a mapped building at
+// the endpoint of a 23 m service segment; past the eject point an infill
+// house face sits ~3.6 m ahead and road tolerance ends ~5 m ahead, so no
+// straight 100 m route exists from that spawn now that collision works
+// (pre-F1 it ghosted through). Paris boot/anchor checks above are
+// unchanged; all drive asserts below are unchanged. Roadlock stays at the
+// session default (ON); roadlock ON/OFF behaviour is covered by probe-f1
+// P2/P3. QT-06 blur/hidden blocks below run on the Foch page.
 phaseName = 'paris-drive';
 {
-  await page.evaluate(() => window.__mapDrive.setRoadLock(false));
-  log('DRIVE route: roadLock=false set via debug bridge before first attempt (see header note)');
+  await loadAnchor('foch-drive', 48.8714858, 2.2782315, 80.5);
+  phaseName = 'paris-drive';
   const before = await page.evaluate(() => window.__mapDrive.state());
   let maxTrafficDuringDrive = before.trafficCount;
   await page.keyboard.down('w');
@@ -210,8 +215,6 @@ phaseName = 'qt06-hidden';
   await page.keyboard.up('w');
   check('QT-06 hidden-tab pause (emulated): odometer frozen while hidden', Math.abs(o2 - o1) < 2, `delta=${(o2 - o1).toFixed(2)}m over 4s`);
   snapshotErrors('qt06-hidden');
-  await page.evaluate(() => window.__mapDrive.setRoadLock(true));
-  log('DRIVE route: roadLock=true restored after QT-06 blocks');
 }
 
 // QT-06: geolocation-denied toast (stubbed geolocation error callback).

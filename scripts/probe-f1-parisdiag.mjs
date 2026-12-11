@@ -4,6 +4,7 @@ const require = createRequire(import.meta.url);
 const { assembleCell, cellTileRange } = require('../.tmp-f1asm/map-data/cellAssembly.js');
 const { GeoFrame } = require('../.tmp-f1asm/geo.js');
 const { OsmStore } = require('../.tmp-f1asm/map-data/osm.js');
+const { generateInfillBuildings } = require('../.tmp-f1asm/world/infill.js');
 const tj = await (await fetch('https://tiles.openfreemap.org/planet', { headers: { 'User-Agent': 'MapDrive-F1-parisdiag/1.0' }, signal: AbortSignal.timeout(30000) })).json();
 const template = tj.tiles[0];
 const cache = new Map();
@@ -17,6 +18,7 @@ async function getTile(z, tx, ty) {
 const frame = new GeoFrame(2.3522, 48.8566, 1);
 const store = new OsmStore(frame);
 let allBuildings = [];
+const retainedCells = [];
 for (let cx = -2; cx <= 2; cx++) {
   for (let cy = -2; cy <= 2; cy++) {
     const range = cellTileRange(frame, cx, cy);
@@ -26,6 +28,7 @@ for (let cx = -2; cx <= 2; cx++) {
         raws.push(await getTile(range.z, tx, ty));
     const cell = assembleCell(frame, cx, cy, raws);
     store.ingestCell(cell);
+    retainedCells.push({ cx, cy, cell });
     allBuildings.push(...cell.buildings);
   }
 }
@@ -78,4 +81,58 @@ function segInfo(p, label) {
 segInfo(snap, 'snapSeg');
 segInfo({ x: snap.x + fx * 8.8, y: snap.y + fy * 8.8 }, 'wedge8.8Seg');
 segInfo({ x: snap.x + fx * 12, y: snap.y + fy * 12 }, 'ahead12Seg');
+// Exit ray: from buildingExit(snap) along boot heading (pack run 2 wedge:
+// eject to exit point, then W-only with roadlock OFF stopped 3.51 m later).
+const exitP = store.buildingExit(snap);
+console.log(`exitP=${JSON.stringify(exitP)}`);
+if (exitP) {
+  for (let d = 0; d <= 30; d += 0.5) {
+    const p = { x: exitP.x + fx * d, y: exitP.y + fy * d };
+    console.log(`exitray ${d.toFixed(1)}m inside=${store.insideBuilding(p)} depth=${store.buildingDepth(p).toFixed(2)} nearRoad=${store.isNearRoad(p)}`);
+  }
+  segInfo({ x: exitP.x + fx * 3.51, y: exitP.y + fy * 3.51 }, 'pack2WedgeSeg');
+  // nearest building (edge distance) to pack2 wedge point
+  const wp = { x: exitP.x + fx * 3.51, y: exitP.y + fy * 3.51 };
+  let bb = null;
+  for (const b of store.allBuildings()) {
+    let dmin = Infinity;
+    for (let i = 0, j = b.polygon.length - 1; i < b.polygon.length; j = i++)
+      dmin = Math.min(dmin, distPtSeg(wp.x, wp.y, b.polygon[j].x, b.polygon[j].y, b.polygon[i].x, b.polygon[i].y));
+    if (!bb || dmin < bb.dmin) bb = { b, dmin, inside: pip(wp.x, wp.y, b.polygon) };
+  }
+  console.log(`pack2wedge nearestBuilding tileId=${bb.b.id} derived=${Math.floor(bb.b.id / 10)} heightM=${bb.b.heightM} distToPolygon=${bb.dmin.toFixed(2)}m insideIt=${bb.inside} bbox=[${bb.b.minX.toFixed(1)},${bb.b.minY.toFixed(1)}..${bb.b.maxX.toFixed(1)},${bb.b.maxY.toFixed(1)}]`);
+}
+// Infill replica (worker path): second store with generateInfillBuildings
+// per cell ingested like chunkBuildWorker does. The mapped-only replica
+// above misses infill footprints that in-game collision sees.
+{
+  const store2 = new OsmStore(frame);
+  let infillTotal = 0;
+  for (const { cx, cy, cell } of retainedCells) {
+    const infill = generateInfillBuildings(cell.roads, cell.buildings, cell.places, cx, cy)
+      .map((ib) => ({ id: ib.id, kind: ib.kind, heightM: ib.heightM, polygon: ib.polygon, minX: ib.minX, maxX: ib.maxX, minY: ib.minY, maxY: ib.maxY }));
+    infillTotal += infill.length;
+    store2.ingestCell({ ...cell, infill });
+  }
+  console.log(`infillReplica buildings=${store2.allBuildings().length} (infill=${infillTotal})`);
+  if (exitP) {
+    for (let d = 0; d <= 12; d += 0.5) {
+      const p = { x: exitP.x + fx * d, y: exitP.y + fy * d };
+      console.log(`exitrayInfill ${d.toFixed(1)}m inside=${store2.insideBuilding(p)} depth=${store2.buildingDepth(p).toFixed(2)} nearRoad=${store2.isNearRoad(p)}`);
+    }
+    const wp = { x: exitP.x + fx * 3.51, y: exitP.y + fy * 3.51 };
+    for (const b of store2.allBuildings()) {
+      if (pip(wp.x, wp.y, b.polygon)) {
+        console.log(`pack2wedge insideInfillReplica building id=${b.id} kind=${b.kind} heightM=${b.heightM} bbox=[${b.minX.toFixed(1)},${b.minY.toFixed(1)}..${b.maxX.toFixed(1)},${b.maxY.toFixed(1)}]`);
+      }
+    }
+    // first exitray distance (0.1m steps) where store2 depth > 0
+    let firstInside = -1;
+    for (let d = 0; d <= 12; d += 0.1) {
+      const p = { x: exitP.x + fx * d, y: exitP.y + fy * d };
+      if (store2.buildingDepth(p) > 0) { firstInside = d; break; }
+    }
+    console.log(`exitrayInfill firstInsideAt=${firstInside >= 0 ? firstInside.toFixed(1) + 'm' : 'none <=12m'}`);
+  }
+}
 console.log('PARISDIAG DONE');
