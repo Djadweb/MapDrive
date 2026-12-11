@@ -338,6 +338,42 @@ export class OsmStore {
     return best === Infinity ? 0 : best;
   }
 
+  /** Nearest point outside every footprint for a point inside one (closest
+   *  point on a containing polygon's edges, nudged 0.6 m outward), or null
+   *  when `w` is not inside any building. Used by the physics spawn-inside
+   *  rescue: a boot snap can land inside a footprint whose cell had not
+   *  loaded at snap time, and heading-based escape cannot free the car
+   *  when the snap heading does not decrease penetration depth. */
+  buildingExit(w: GroundPoint): GroundPoint | null {
+    this.ensureIndex();
+    let bestD = Infinity;
+    let bcx = 0, bcy = 0, bax = 0, bay = 0, bbx = 0, bby = 0;
+    for (const b of this.buildingList) {
+      if (w.x < b.minX || w.x > b.maxX || w.y < b.minY || w.y > b.maxY) continue;
+      if (!pointInRing(w.x, w.y, b.polygon)) continue;
+      for (let i = 0, j = b.polygon.length - 1; i < b.polygon.length; j = i++) {
+        const ax = b.polygon[j].x, ay = b.polygon[j].y;
+        const bx = b.polygon[i].x, by = b.polygon[i].y;
+        const vx = bx - ax, vy = by - ay;
+        const len2 = vx * vx + vy * vy;
+        const t = len2 === 0 ? 0 : clamp(((w.x - ax) * vx + (w.y - ay) * vy) / len2, 0, 1);
+        const cx = ax + vx * t, cy = ay + vy * t;
+        const d = Math.hypot(w.x - cx, w.y - cy);
+        if (d < bestD) { bestD = d; bcx = cx; bcy = cy; bax = ax; bay = ay; bbx = bx; bby = by; }
+      }
+    }
+    if (bestD === Infinity) return null;
+    const ex = bbx - bax, ey = bby - bay;
+    const len = Math.hypot(ex, ey);
+    if (len === 0) return null;
+    const nx = -ey / len, ny = ex / len;
+    for (const s of [1, -1]) {
+      const cand: GroundPoint = { x: bcx + nx * s * 0.6, y: bcy + ny * s * 0.6 };
+      if (this.buildingDepth(cand) === 0) return cand;
+    }
+    return null;
+  }
+
   nearestRoadName(w: GroundPoint): string {
     const n = this.nearestRoad(w);
     return n?.seg.name ?? '';

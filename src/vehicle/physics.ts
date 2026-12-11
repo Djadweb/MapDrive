@@ -34,6 +34,9 @@ export class VehiclePhysics {
   /** World at the end of the previous step; a >2 m jump means an external
    *  teleport/snap replaced `world` (new GeoFrame), so check state resets. */
   private lastStepWorld: GroundPoint | null = null;
+  /** Set by the spawn-inside eject in enforceMovement; step() must not count
+   *  the eject displacement as driven distance in the odometer. */
+  private ejectedThisStep = false;
 
   constructor(world: GroundPoint, headingDeg: number, roadLock = true) {
     this.world = world;
@@ -53,6 +56,7 @@ export class VehiclePhysics {
       this.moveCheckDistM = 0;
       this.moveCheckTimeS = 0;
     }
+    this.ejectedThisStep = false;
     const prev: GroundPoint = { ...this.world };
     const steerTarget = (input.right ? 1 : 0) - (input.left ? 1 : 0);
     this.steerVis += clamp(steerTarget - this.steerVis, -dt * 7, dt * 7);
@@ -118,7 +122,7 @@ export class VehiclePhysics {
 
     this.enforceMovement(prev, store, dt);
     const travelled = Math.hypot(this.world.x - prev.x, this.world.y - prev.y);
-    if (travelled < 50) this.odometerM += travelled;
+    if (!this.ejectedThisStep && travelled < 50) this.odometerM += travelled;
     this.lastStepWorld = { ...this.world };
   }
 
@@ -145,6 +149,26 @@ export class VehiclePhysics {
         if (store.buildingDepth(slideX) === 0) { this.world = slideX; return; }
         const slideY: GroundPoint = { x: prev.x, y: cand.y };
         if (store.buildingDepth(slideY) === 0) { this.world = slideY; return; }
+        // Spawn-inside rescue: the car started this substep already inside
+        // a footprint (boot snap ran before the cell containing the
+        // building loaded, so the snap guard could not see it). When the
+        // snap heading does not decrease depth, escape-by-driving is
+        // impossible and reverting to prev would trap the car inside
+        // forever (speed reset every substep). Eject to the nearest
+        // outside point instead. Only fires when prev was already inside,
+        // so approach-from-outside collision (never inside) is unchanged.
+        if (prevDepth > 0) {
+          const exit = store.buildingExit(prev);
+          if (exit) {
+            this.world = exit;
+            this.speedMs = 0;
+            this.ejectedThisStep = true;
+            this.lastGoodPos = null;
+            this.moveCheckDistM = 0;
+            this.moveCheckTimeS = 0;
+            return;
+          }
+        }
         this.world = { ...prev };
         this.speedMs = 0;
         return;

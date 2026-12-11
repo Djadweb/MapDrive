@@ -62,4 +62,20 @@ for (const b of store.allBuildings()) {
   if (!best || dmin < best.dmin) best = { b, dmin, inside };
 }
 console.log(`nearest building tileId=${best.b.id} derived=${Math.floor(best.b.id / 10)} heightM=${best.b.heightM} distToPolygon=${best.dmin.toFixed(2)}m snapInsideIt=${best.inside} bbox=[${best.b.minX.toFixed(1)},${best.b.minY.toFixed(1)}..${best.b.maxX.toFixed(1)},${best.b.maxY.toFixed(1)}]`);
+// Fine ray along boot heading (forward + reverse): depth/inside/nearRoad.
+for (let d = -20; d <= 120; d += 1) {
+  const p = { x: snap.x + fx * d, y: snap.y + fy * d };
+  console.log(`ray ${d}m inside=${store.insideBuilding(p)} depth=${store.buildingDepth(p).toFixed(2)} nearRoad=${store.isNearRoad(p)}`);
+}
+// Nearest road segment at snap + at 8.8m ahead (mini-wedge point).
+function segInfo(p, label) {
+  const n = store.nearestRoad(p);
+  if (!n) { console.log(`${label} nearestRoad=null`); return; }
+  const s = n.seg;
+  const len = Math.hypot(s.bx - s.ax, s.by - s.ay);
+  console.log(`${label} dist=${n.dist.toFixed(2)}m tol=${n.tol} roadId=${s.roadId} derived=${Math.floor(s.roadId / 10)} class=${s.roadClass} name=${JSON.stringify(s.name)} segLen=${len.toFixed(1)}m a=(${s.ax.toFixed(1)},${s.ay.toFixed(1)}) b=(${s.bx.toFixed(1)},${s.by.toFixed(1)}) segHeading=${s.headingDeg.toFixed(1)}`);
+}
+segInfo(snap, 'snapSeg');
+segInfo({ x: snap.x + fx * 8.8, y: snap.y + fy * 8.8 }, 'wedge8.8Seg');
+segInfo({ x: snap.x + fx * 12, y: snap.y + fy * 12 }, 'ahead12Seg');
 console.log('PARISDIAG DONE');
