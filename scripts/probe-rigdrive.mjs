@@ -36,6 +36,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const [base, shotsDir, logPath] = process.argv.slice(2);
+const phaseFilter = process.argv[5] ?? null; // optional 'rig' = rig phase only (attempt-4 rerun)
 if (!base || !shotsDir || !logPath) {
   console.error('usage: node scripts/probe-rigdrive.mjs <baseUrl> <shotsDir> <logPath>');
   process.exit(2);
@@ -182,14 +183,16 @@ async function drivePhase(cfg) {
       await shot(path.join(shotsDir, `${cfg.shotPrefix}-wedge.png`));
       break;
     }
-    // Waypoint pursuit (rig): steer to current waypoint, advance within 15m.
-    while (wpIdx < waypoints.length - 1 && haversineM(ll, waypoints[wpIdx]) < 15) wpIdx++;
+    // Waypoint pursuit (rig): steer to current waypoint, advance within
+    // cfg.wpAdvanceM (default 15m); deadband cfg.deadbandDeg (default 5deg).
+    while (wpIdx < waypoints.length - 1 && haversineM(ll, waypoints[wpIdx]) < (cfg.wpAdvanceM ?? 15)) wpIdx++;
     const curTarget = waypoints[wpIdx];
     const desired = bearingDeg(ll, curTarget);
     const err = angErr(desired, st.headingDeg);
+    const deadband = cfg.deadbandDeg ?? 5;
     await page.keyboard.up('a'); await page.keyboard.up('d');
-    if (err > 5) await page.keyboard.down('d');
-    else if (err < -5) await page.keyboard.down('a');
+    if (err > deadband) await page.keyboard.down('d');
+    else if (err < -deadband) await page.keyboard.down('a');
     if (cfg.speedCapKmh !== null && cfg.speedCapKmh !== undefined) {
       if (st.kmh >= cfg.speedCapKmh) await page.keyboard.up('w');
       else await page.keyboard.down('w');
@@ -296,6 +299,10 @@ const rig = await drivePhase({
   name: 'rig', bootLat: rigBoot.lat, bootLng: rigBoot.lng, heading: rigHeading,
   targetLat: rigFinal.lat, targetLng: rigFinal.lng, roadLock: null, speedCapKmh: 60,
   maxWallMs: 300000, shotPrefix: 'rigdrive', waypoints: RIG_WAYPOINTS,
+  // Attempt-4 steering refinement (flagged for QA, assertions unchanged):
+  // tighter deadband/advance so the DRIVEN path tracks the walk straightness
+  // (attempt-3 driven maxTurn 6.9deg was pursuit weaving at deadband 5deg).
+  deadbandDeg: 2, wpAdvanceM: 10,
 });
 {
   const { samples, st0 } = rig;
@@ -320,6 +327,7 @@ const rig = await drivePhase({
 }
 
 // ---------------- Part 2: Bois patch re-drive (ruling 3 exact rule)
+if (phaseFilter !== 'rig') {
 const PATCH_START = { lat: 48.8247683, lng: 2.4260187 };
 const PATCH_END = { lat: 48.8251869, lng: 2.4283910 };
 const bois = await drivePhase({
@@ -344,6 +352,7 @@ const bois = await drivePhase({
       `gTotal=${g.gT.toFixed(2)}% (halves ${g.g1.toFixed(2)}% / ${g.g2.toFixed(2)}% recorded)`);
     log(`INFO bois maxLateralFromPatchLine=${Math.max(...ps.map((s) => s.patchLateral)).toFixed(1)}m firstInSeg=${JSON.stringify(first)} lastInSeg=${JSON.stringify(lastP)} (ruling3-4 clearance re-profile in analyse script)`);
   }
+}
 }
 
 await browser.close();
