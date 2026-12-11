@@ -22,6 +22,18 @@ export class VehiclePhysics {
   onRoad = true;
   surfaceCap = TOP_SPEED;
   roadLock: boolean;
+  /** Travelled distance / elapsed time since the last enforceMovement check
+   *  (F1 fix: checks run every <=0.5 m travelled or <=0.1 s, whichever first,
+   *  so tested intervals stay <=1.0 m at any speed incl. top-speed substeps). */
+  private moveCheckDistM = 0;
+  private moveCheckTimeS = 0;
+  /** Last position that passed a check (not blocked); slide/revert targets
+   *  are anchored here so throttled checks cannot creep past a tolerance
+   *  edge one unchecked interval at a time. Null until the first good check. */
+  private lastGoodPos: GroundPoint | null = null;
+  /** World at the end of the previous step; a >2 m jump means an external
+   *  teleport/snap replaced `world` (new GeoFrame), so check state resets. */
+  private lastStepWorld: GroundPoint | null = null;
 
   constructor(world: GroundPoint, headingDeg: number, roadLock = true) {
     this.world = world;
@@ -36,6 +48,11 @@ export class VehiclePhysics {
     demo: boolean,
     heightAt?: (w: GroundPoint) => number | null,
   ) {
+    if (this.lastStepWorld && Math.hypot(this.world.x - this.lastStepWorld.x, this.world.y - this.lastStepWorld.y) > 2) {
+      this.lastGoodPos = null;
+      this.moveCheckDistM = 0;
+      this.moveCheckTimeS = 0;
+    }
     const prev: GroundPoint = { ...this.world };
     const steerTarget = (input.right ? 1 : 0) - (input.left ? 1 : 0);
     this.steerVis += clamp(steerTarget - this.steerVis, -dt * 7, dt * 7);
@@ -99,32 +116,72 @@ export class VehiclePhysics {
     // Ground coordinates are anchor-local true metres: no Mercator world
     // wrap/clamp (08 section 4). Travel/teleport resets the frame instead.
 
-    this.enforceMovement(prev, store);
+    this.enforceMovement(prev, store, dt);
     const travelled = Math.hypot(this.world.x - prev.x, this.world.y - prev.y);
     if (travelled < 50) this.odometerM += travelled;
+    this.lastStepWorld = { ...this.world };
   }
 
   private check(w: GroundPoint, store: OsmStore): { blocked: boolean; onRoad: boolean } {
     return { blocked: store.insideBuilding(w), onRoad: store.isNearRoad(w) };
   }
 
-  private enforceMovement(prev: GroundPoint, store: OsmStore) {
+  private enforceMovement(prev: GroundPoint, store: OsmStore, dt: number) {
     const cand = this.world;
+    // Building safety every substep (cheap bbox scan in buildingDepth):
+    // a candidate inside a footprint slides along the face from the
+    // previous substep position (outside by induction) or reverts to it,
+    // so penetration past a face is at most one substep of travel. The
+    // road scan below stays throttled. Escape rule: a car that starts the
+    // substep already inside (snap-spawned before its cell loaded) may
+    // keep moving while its penetration depth strictly decreases.
+    const candDepth = store.buildingDepth(cand);
+    let escaping = false;
+    if (candDepth > 0) {
+      const prevDepth = store.buildingDepth(prev);
+      escaping = prevDepth > 0 && candDepth < prevDepth;
+      if (!escaping) {
+        const slideX: GroundPoint = { x: cand.x, y: prev.y };
+        if (store.buildingDepth(slideX) === 0) { this.world = slideX; return; }
+        const slideY: GroundPoint = { x: prev.x, y: cand.y };
+        if (store.buildingDepth(slideY) === 0) { this.world = slideY; return; }
+        this.world = { ...prev };
+        this.speedMs = 0;
+        return;
+      }
+    }
     const dx = cand.x - prev.x;
     const dy = cand.y - prev.y;
-    if (dx * dx + dy * dy < 0.16) return;
+    // F1: accumulate travelled distance/time and test the candidate at
+    // travelled intervals <=1.0 m (0.5 m trigger + <=0.46 m max substep at
+    // 55 m/s), refreshing onRoad within 1.0 m travelled or 0.1 s elapsed.
+    this.moveCheckDistM += Math.hypot(dx, dy);
+    this.moveCheckTimeS += dt;
+    if (this.moveCheckDistM < 0.5 && this.moveCheckTimeS < 0.1) return;
+    this.moveCheckDistM = 0;
+    this.moveCheckTimeS = 0;
     const res = this.check(cand, store);
     this.onRoad = res.onRoad;
     const isBlocked = (r: { blocked: boolean; onRoad: boolean }) =>
       r.blocked || (this.roadLock && !r.onRoad);
-    if (!isBlocked(res)) return;
-    const slideX: GroundPoint = { x: cand.x, y: prev.y };
+    // Escaping a spawn-inside footprint (see above): the building component
+    // does not block while depth strictly decreases; lastGoodPos is only
+    // updated by a fully unblocked check, so slides stay anchored outside.
+    if (escaping && !(this.roadLock && !res.onRoad)) return;
+    if (!isBlocked(res)) { this.lastGoodPos = { ...cand }; return; }
+    // Anchor slides/revert at the last position that passed a check, so a
+    // blocked candidate cannot ratchet past an edge between throttled checks.
+    const base = this.lastGoodPos ?? prev;
+    const slideX: GroundPoint = { x: cand.x, y: base.y };
     const rx = this.check(slideX, store);
-    if (!isBlocked(rx)) { this.world = slideX; this.onRoad = rx.onRoad; return; }
-    const slideY: GroundPoint = { x: prev.x, y: cand.y };
+    if (!isBlocked(rx)) { this.world = slideX; this.onRoad = rx.onRoad; this.lastGoodPos = { ...slideX }; return; }
+    const slideY: GroundPoint = { x: base.x, y: cand.y };
     const ry = this.check(slideY, store);
-    if (!isBlocked(ry)) { this.world = slideY; this.onRoad = ry.onRoad; return; }
-    this.world = { ...prev };
+    if (!isBlocked(ry)) { this.world = slideY; this.onRoad = ry.onRoad; this.lastGoodPos = { ...slideY }; return; }
+    this.world = { ...base };
+    // F1: the flag must describe the final (reverted) position, not the
+    // blocked candidate tested above.
+    this.onRoad = this.check(base, store).onRoad;
     this.speedMs = 0;
   }
 }

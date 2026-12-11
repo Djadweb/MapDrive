@@ -320,6 +320,24 @@ export class OsmStore {
     return false;
   }
 
+  /** Penetration depth (m) inside a building footprint: 0 when outside,
+   *  else the min distance to the containing polygon's edges. Used by the
+   *  F1 escape rule for cars snap-spawned inside a footprint (snap runs
+   *  before neighbouring cells load, so the check there cannot see it). */
+  buildingDepth(w: GroundPoint): number {
+    this.ensureIndex();
+    let best = Infinity;
+    for (const b of this.buildingList) {
+      if (w.x < b.minX || w.x > b.maxX || w.y < b.minY || w.y > b.maxY) continue;
+      if (!pointInRing(w.x, w.y, b.polygon)) continue;
+      for (let i = 0, j = b.polygon.length - 1; i < b.polygon.length; j = i++) {
+        const d = distPtSeg(w.x, w.y, b.polygon[j].x, b.polygon[j].y, b.polygon[i].x, b.polygon[i].y);
+        if (d < best) best = d;
+      }
+    }
+    return best === Infinity ? 0 : best;
+  }
+
   nearestRoadName(w: GroundPoint): string {
     const n = this.nearestRoad(w);
     return n?.seg.name ?? '';
@@ -353,6 +371,11 @@ export class OsmStore {
       const py = s.ay + vy * t;
       const d = Math.hypot(target.x - px, target.y - py);
       const score = d - bonusFor(s.roadClass);
+      // F1: never snap-spawn inside a building footprint (a long polygon
+      // edge can cross a bending centreline; with collision live the car
+      // would start wedged inside the building). Only tested for a point
+      // that would otherwise become the new best.
+      if (score < bestScore && this.insideBuilding({ x: px, y: py })) continue;
       if (score < bestScore) {
         bestScore = score;
         bestDist = d;
