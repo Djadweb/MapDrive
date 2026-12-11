@@ -1,11 +1,11 @@
 // F1 P2 condition (handoff 23): BLOCK20-equivalent physics-step cost on an
-// INFILL-LOADED Paris store — the probe-f1-parisdiag 5x5 Paris replica
+// INFILL-LOADED Paris store â€” the probe-f1-parisdiag 5x5 Paris replica
 // (production assembly + worker-style generateInfillBuildings per cell),
 // exact list sizes printed. Same metrics/scenarios as probe-f1-cost.mjs
 // (Tokyo mapped-only) plus DEPTHONLY (store.buildingDepth, the actual
 // per-substep call in final physics). Bound (handoff 23): BLOCK20 p50/p95
 // under 5 ms; single-sample max reported, not hidden. Evidence run only:
-// if p95 exceeds the bound, file the numbers — no optimisation in this task.
+// if p95 exceeds the bound, file the numbers â€” no optimisation in this task.
 // Compile first:
 //   pnpm exec tsc src/map-data/cellAssembly.ts src/vehicle/physics.ts src/world/infill.ts --ignoreConfig --outDir .tmp-f1asm --module commonjs --target es2022 --skipLibCheck --esModuleInterop
 //   (+ {"type":"commonjs"} package.json inside .tmp-f1asm/)
@@ -53,7 +53,7 @@ for (let cx = -2; cx <= 2; cx++) {
         raws.push(await getTile(range.z, tx, ty));
     const cell = assembleCell(frame, cx, cy, raws);
     mappedTotal += cell.buildings.length;
-    const infill = generateInfillBuildings(cell.roads, cell.buildings, cell.places, cx, cy)
+    const infill = generateInfillBuildings(cell.roads, cell.buildings, cell.places, cx, cy, cell.parkPolys ?? [])
       .map((ib) => ({ id: ib.id, kind: ib.kind, heightM: ib.heightM, polygon: ib.polygon, minX: ib.minX, maxX: ib.maxX, minY: ib.minY, maxY: ib.maxY }));
     infillTotal += infill.length;
     if (store.ingestCell({ ...cell, infill })) ingested++;

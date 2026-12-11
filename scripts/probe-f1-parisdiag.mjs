@@ -109,7 +109,7 @@ if (exitP) {
   const store2 = new OsmStore(frame);
   let infillTotal = 0;
   for (const { cx, cy, cell } of retainedCells) {
-    const infill = generateInfillBuildings(cell.roads, cell.buildings, cell.places, cx, cy)
+    const infill = generateInfillBuildings(cell.roads, cell.buildings, cell.places, cx, cy, cell.parkPolys ?? [])
       .map((ib) => ({ id: ib.id, kind: ib.kind, heightM: ib.heightM, polygon: ib.polygon, minX: ib.minX, maxX: ib.maxX, minY: ib.minY, maxY: ib.maxY }));
     infillTotal += infill.length;
     store2.ingestCell({ ...cell, infill });

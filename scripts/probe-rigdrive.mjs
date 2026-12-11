@@ -21,11 +21,12 @@
 //    250 vs segment 257.2 hit infill-block -100900024 at 6.25 m). Boot point
 //    is the walk point at along~102 m, heading along the walk. Waypoints
 //    from scripts/probe-rigdrive-diag.mjs (rigWalkWaypoints, this session).
-//  - Rig speed cap removed (null): at the 32 km/h cap the 300 m drive needs
-//    ~35 s game time = >300 s wall at the measured headless ratio (~10-16x,
-//    attempt-1 rig samples), exceeding the mandated 300 s wall cap. All
-//    pass assertions unchanged; grade/onRoad criteria are speed-independent
-//    post-F1. Bois keeps its 22 km/h cap (protocol unchanged).
+//  - Rig speed cap: attempt 2 ran uncapped (maxKmh 130 logged) which QA
+//    accepted only with a condition (handoff 26): next drive cap <=60 km/h.
+//    Attempt 3 (this commit) caps at 60 km/h. Wall estimate from attempt-2
+//    samples (103.8m by tS=62s wall uncapped, game ~5s -> ratio ~12x):
+//    300m at ~15 m/s avg game speed ~= 20s game ~= 240s wall < 300s cap.
+//    All pass assertions unchanged. Bois keeps its 22 km/h cap.
 //  - Brake: 's' only while kmh>8 (released immediately below that, then drag
 //    to stop) so the car cannot reverse-creep and pollute odometer totals;
 //    RESULT now reports sample-based odomDelta as primary (attempt-1 RESULT
@@ -293,7 +294,7 @@ const rigHeading = Math.round(bearingDeg(rigBoot, RIG_WAYPOINTS[1]));
 log(`RIG frozen window derived=390852614 boot(walk@102)=${rigBoot.lat.toFixed(7)},${rigBoot.lng.toFixed(7)} target(walk@409)=${rigFinal.lat.toFixed(7)},${rigFinal.lng.toFixed(7)} heading=${rigHeading} waypoints=${RIG_WAYPOINTS.length}`);
 const rig = await drivePhase({
   name: 'rig', bootLat: rigBoot.lat, bootLng: rigBoot.lng, heading: rigHeading,
-  targetLat: rigFinal.lat, targetLng: rigFinal.lng, roadLock: null, speedCapKmh: null,
+  targetLat: rigFinal.lat, targetLng: rigFinal.lng, roadLock: null, speedCapKmh: 60,
   maxWallMs: 300000, shotPrefix: 'rigdrive', waypoints: RIG_WAYPOINTS,
 });
 {

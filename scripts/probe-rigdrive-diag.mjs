@@ -36,7 +36,7 @@ async function buildStores(frame, label) {
           raws.push(await getTile(range.z, tx, ty));
       const cell = assembleCell(frame, cx, cy, raws);
       mapped.ingestCell(cell);
-      const infill = generateInfillBuildings(cell.roads, cell.buildings, cell.places, cx, cy)
+      const infill = generateInfillBuildings(cell.roads, cell.buildings, cell.places, cx, cy, cell.parkPolys ?? [])
         .map((ib) => ({ id: ib.id, kind: ib.kind, heightM: ib.heightM, polygon: ib.polygon, minX: ib.minX, maxX: ib.maxX, minY: ib.minY, maxY: ib.maxY }));
       infillTotal += infill.length;
       withInfill.ingestCell({ ...cell, infill });
@@ -81,7 +81,7 @@ function rayFirstInside(store, origin, headingDeg, maxM, label) {
 
 // ---------------- Rig / Aoyama window
 {
-  // Attempt-2 in-game frame anchor (wp0 boot) — cell partition/infill seeds
+  // Attempt-2 in-game frame anchor (wp0 boot) â€” cell partition/infill seeds
   // depend on frame offset, so the replica must use the game's exact frame.
   const frame = new GeoFrame(139.7299526, 35.6745373, 1);
   const { mapped, withInfill } = await buildStores(frame, 'rig');
