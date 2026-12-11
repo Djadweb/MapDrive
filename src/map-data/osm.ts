@@ -50,6 +50,12 @@ export interface ChunkData {
   buildings: BuildingData[];
   /** Infill buildings generated once per cell by the worker (08 B4). */
   infill: BuildingData[];
+  /**
+   * Park/wood landcover polygons (ground metres) decoded at assembly.
+   * Worker-only input to infill generation (07 test 3 subset: no infill
+   * inside park/wood); stripped from the posted payload by the worker.
+   */
+  parkPolys?: GroundPoint[][];
   points: PointFeature[];
   places: PlaceLabel[];
   /** GeoFrame epoch this cell was assembled in; stale epochs are discarded. */

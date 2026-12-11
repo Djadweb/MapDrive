@@ -92,12 +92,15 @@ self.onmessage = (e: MessageEvent<WorkerMessage>) => {
   }
   const t1 = performance.now();
   try {
-    const infill = generateInfillBuildings(cellData.roads, cellData.buildings, cellData.places, job.cellX, job.cellY)
+    const infill = generateInfillBuildings(cellData.roads, cellData.buildings, cellData.places, job.cellX, job.cellY, cellData.parkPolys ?? [])
       .map((ib) => ({
         id: ib.id, kind: ib.kind, heightM: ib.heightM, polygon: ib.polygon,
         minX: ib.minX, maxX: ib.maxX, minY: ib.minY, maxY: ib.maxY,
       }));
     cellData = { ...cellData, infill };
+    // parkPolys are a worker-only generator input; don't post them to the
+    // main thread with every cell payload.
+    delete cellData.parkPolys;
     const frame = new GeoFrame(job.frame.anchorLng, job.frame.anchorLat, job.frame.epoch);
     const bounds = {
       x0: job.cellX * CELL - DEM_MARGIN,

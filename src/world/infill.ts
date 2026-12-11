@@ -25,6 +25,43 @@ function pointInPoly(x: number, y: number, poly: GroundPoint[]): boolean {
   return inside;
 }
 
+function segSegIntersect(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, dx: number, dy: number): boolean {
+  const d1x = bx - ax, d1y = by - ay, d2x = dx - cx, d2y = dy - cy;
+  const denom = d1x * d2y - d1y * d2x;
+  if (Math.abs(denom) < 1e-12) return false; // parallel: collinear overlap is caught by endpoint-to-edge distances (=0)
+  const t = ((cx - ax) * d2y - (cy - ay) * d2x) / denom;
+  const u = ((cx - ax) * d1y - (cy - ay) * d1x) / denom;
+  return t >= 0 && t <= 1 && u >= 0 && u <= 1;
+}
+
+/** Exact distance between a segment and a polygon: 0 when they touch/intersect
+ *  or an endpoint lies inside; else min vertex-to-segment / endpoint-to-edge. */
+function segPolyDist(ax: number, ay: number, bx: number, by: number, poly: GroundPoint[]): number {
+  if (pointInPoly(ax, ay, poly) || pointInPoly(bx, by, poly)) return 0;
+  let best = Infinity;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const ex1 = poly[j], ex2 = poly[i];
+    if (segSegIntersect(ax, ay, bx, by, ex1.x, ex1.y, ex2.x, ex2.y)) return 0;
+    best = Math.min(best, distPtSeg2(ex2.x, ex2.y, ax, ay, bx, by));
+    best = Math.min(best, distPtSeg2(ax, ay, ex1.x, ex1.y, ex2.x, ex2.y));
+    best = Math.min(best, distPtSeg2(bx, by, ex1.x, ex1.y, ex2.x, ex2.y));
+  }
+  return best;
+}
+
+/** True when polygons overlap: centre/vertex containment either way, or any edge crossing. */
+function polysOverlap(a: GroundPoint[], b: GroundPoint[], acx: number, acy: number): boolean {
+  if (pointInPoly(acx, acy, b)) return true;
+  for (const p of a) if (pointInPoly(p.x, p.y, b)) return true;
+  for (const p of b) if (pointInPoly(p.x, p.y, a)) return true;
+  for (let i = 0, j = a.length - 1; i < a.length; j = i++) {
+    for (let k = 0, l = b.length - 1; k < b.length; l = k++) {
+      if (segSegIntersect(a[j].x, a[j].y, a[i].x, a[i].y, b[l].x, b[l].y, b[k].x, b[k].y)) return true;
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------- procedural infill
 // Dense-city OSM coverage is good, but whole regions (e.g. much of Algeria's
 // wilayas) have roads with almost no mapped buildings. We generate seeded,
@@ -81,6 +118,7 @@ export function generateInfillBuildings(
   places: PlaceLabel[],
   cellX: number,
   cellY: number,
+  parkPolys: GroundPoint[][] = [],
 ): InfillBuilding[] {
   const out: InfillBuilding[] = [];
   if (!roads.length) return out;
@@ -119,6 +157,48 @@ export function generateInfillBuildings(
     }
   }
   if (!segs.length) return out;
+
+  // --- Route C corridor/park guards (handoff 26): a SEPARATE all-roads list
+  // including motorway/trunk/links (frontage generation above unchanged).
+  // Candidates in both passes are rejected when their POLYGON (exact
+  // segment-to-polygon distance, segPolyDist) comes within half-width+2.0 m
+  // of any drivable centreline, or when they overlap park/wood landcover.
+  const allSegs: Seg[] = [];
+  for (const r of roads) {
+    const pts = r.sampledPts ?? r.pts;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (len < 3) continue;
+      allSegs.push({ ax: a.x, ay: a.y, bx: b.x, by: b.y, half: r.widthM / 2, cls: r.roadClass, len });
+    }
+  }
+  const parkBoxes = parkPolys.map((poly) => {
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of poly) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return { poly, minX, maxX, minY, maxY };
+  });
+  const hitsPark = (poly: GroundPoint[], cx0: number, cy0: number, minX: number, maxX: number, minY: number, maxY: number): boolean => {
+    for (const pb of parkBoxes) {
+      if (maxX < pb.minX || minX > pb.maxX || maxY < pb.minY || minY > pb.maxY) continue;
+      if (polysOverlap(poly, pb.poly, cx0, cy0)) return true;
+    }
+    return false;
+  };
+  const corridorClear = (poly: GroundPoint[], cx0: number, cy0: number, radius: number): boolean => {
+    for (const s of allSegs) {
+      // Centre-distance prefilter: only segments that could be within
+      // half+2 of some polygon point need the exact test.
+      if (distPtSeg2(cx0, cy0, s.ax, s.ay, s.bx, s.by) > s.half + 2 + radius) continue;
+      if (segPolyDist(s.ax, s.ay, s.bx, s.by, poly) < s.half + 2) return false;
+    }
+    return true;
+  };
 
   const distToRoad = (x: number, y: number): number => {
     let best = Infinity;
@@ -204,6 +284,17 @@ export function generateInfillBuildings(
       }
       if (bad) continue;
       if (distToRoad(bx, by) < 4.5) continue;
+      // Route C: exclude park/wood landcover (centre inside, or polygon overlap).
+      {
+        let pMinX = Infinity, pMaxX = -Infinity, pMinY = Infinity, pMaxY = -Infinity;
+        for (const p of poly) {
+          if (p.x < pMinX) pMinX = p.x;
+          if (p.x > pMaxX) pMaxX = p.x;
+          if (p.y < pMinY) pMinY = p.y;
+          if (p.y > pMaxY) pMaxY = p.y;
+        }
+        if (hitsPark(poly, bx, by, pMinX, pMaxX, pMinY, pMaxY)) continue;
+      }
       for (const pp of placed) {
         if (bx >= pp.minX - 1 && bx <= pp.maxX + 1 && by >= pp.minY - 1 && by <= pp.maxY + 1) { bad = true; break; }
       }
@@ -211,6 +302,12 @@ export function generateInfillBuildings(
       // Span overlap on the same segment/side (fronts are intervals along u).
       const lo = Math.min(...cornersUV.map((c) => c[0])), hi = Math.max(...cornersUV.map((c) => c[0]));
       if (spans.some((sp) => sp.side === side && lo < sp.hi + 1 && hi > sp.lo - 1)) continue;
+      // Route C corridor: exact polygon-to-centreline clearance >= half+2m
+      // against EVERY drivable road (incl. motorway/trunk/links and its own).
+      {
+        const radius = Math.max(...poly.map((p) => Math.hypot(p.x - bx, p.y - by)));
+        if (!corridorClear(poly, bx, by, radius)) continue;
+      }
 
       const heightM = Math.max(3, floors * 3.1 + (rng() < 0.25 ? 0.6 : 0));
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -301,6 +398,14 @@ export function generateInfillBuildings(
         for (const p of poly) {
           minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
           minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+        }
+        // Route C (pass 2): no infill inside park/wood landcover, and the
+        // polygon must clear every drivable centreline by half+2m (exact
+        // segment-to-polygon distance, all-roads list incl. trunk/motorway).
+        if (hitsPark(poly, jx, jy, minX, maxX, minY, maxY)) continue;
+        {
+          const radius = Math.max(...poly.map((p) => Math.hypot(p.x - jx, p.y - jy)));
+          if (!corridorClear(poly, jx, jy, radius)) continue;
         }
         placed.push({ minX, maxX, minY, maxY, poly });
         out.push({

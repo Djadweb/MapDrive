@@ -150,6 +150,7 @@ export function assembleCell(
   const buildings: BuildingData[] = [];
   const points: PointFeature[] = [];
   const places: PlaceLabel[] = [];
+  const parkPolys: GroundPoint[][] = [];
 
   for (const raw of tiles) {
     if (!raw.bytes.length) continue;
@@ -258,6 +259,10 @@ export function assembleCell(
             minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
             minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
           }
+          // Carry the park/wood polygon itself to the worker's infill
+          // generator (exclusion test 3 subset); only polys touching this
+          // cell's expanded bounds can affect candidates generated here.
+          if (maxX >= x0 && minX <= x1 && maxY >= y0 && minY <= y1) parkPolys.push(wpts);
           for (let gx = Math.floor(minX / 22) * 22 + 11; gx <= maxX; gx += 22) {
             for (let gy = Math.floor(minY / 22) * 22 + 11; gy <= maxY; gy += 22) {
               if (!pointInRing(gx, gy, wpts)) continue;
@@ -281,7 +286,7 @@ export function assembleCell(
     r.sampledPts = sampleRoadPoints(r.pts);
   }
 
-  return { cellX: cx, cellY: cy, roads, buildings: shrunk, infill: [], points, places, frameEpoch: frame.epoch };
+  return { cellX: cx, cellY: cy, roads, buildings: shrunk, infill: [], parkPolys, points, places, frameEpoch: frame.epoch };
 }
 
 function tileN(z: number): number {
