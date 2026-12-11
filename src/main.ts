@@ -19,6 +19,13 @@ import { Minimap } from './ui/Minimap';
 import { OsmStore } from './map-data/osm';
 import { loadQuality, saveQuality, qualitySettings, type QualityLevel } from './settings';
 
+// Build-time debug-surface flag: true on the dev server and on QA builds
+// (`vite build --mode qa`), false in the release build (`vite build`).
+// Vite replaces import.meta.env.* with literals at transform time, so the
+// release minifier folds this to `false` and compiles every guarded branch
+// out entirely - the release bundle carries no runtime switch and no spoof.
+const DEBUG_SURFACE = import.meta.env.DEV || import.meta.env.MODE === 'qa';
+
 // ---------------------------------------------------------------- state
 const params = new URLSearchParams(location.search);
 
@@ -67,6 +74,10 @@ const physics = new VehiclePhysics(
 );
 const demo = params.get('demo') === '1';
 let carId = params.get('car') ?? localStorage.getItem('md_car') ?? CARS[0].id;
+// Unknown ids resolve to the default car (carDefById fallback) — normalise
+// the stored id too so STATE and persisted md_car carry the resolved def id
+// instead of raw junk (QA handoff 34 condition (b), handoff 35).
+carId = carDefById(carId).id;
 
 // Completed trips for car unlocks (07 §4.1: Sport at 3, Supercar at 10).
 // On the record: this build has no trip loop yet (vertical-slice scope),
@@ -79,11 +90,13 @@ function carUnlocked(car: CarDef) { return trips >= car.unlockTrips; }
 // Boot-lock gating (QA handoff 32 ruling 2, P3): on a non-debug boot, a
 // locked car selected via ?car= or persisted md_car falls back to the
 // Executive Sedan (always unlocked) BEFORE handling/model load, so
-// physics, model and STATE carId all agree. debug=1 boots are the
-// test-harness exemption (ungated pick kept); the debug setCar bridge
-// stays ungated as before. The fallback carId is what persist() then
-// stores as md_car on its next write.
-if (params.get('debug') !== '1' && !carUnlocked(carDefById(carId))) {
+// physics, model and STATE carId all agree. The debug exemption exists
+// only in debug-surface builds (dev / `vite build --mode qa`); the
+// release build has __DEBUG_SURFACE__ = false, so `?debug=1` is never
+// honoured and the trip lock always applies (QA handoff 34 R1). The
+// debug setCar bridge is likewise compiled out of release builds.
+const debugBoot = DEBUG_SURFACE && params.get('debug') === '1';
+if (!debugBoot && !carUnlocked(carDefById(carId))) {
   carId = CARS[0].id;
 }
 physics.setHandling(carDefById(carId).handling);
@@ -868,7 +881,10 @@ interface MapDriveDebug {
   state: () => Record<string, unknown>;
   map: unknown;
 }
-(window as unknown as { __mapDrive: MapDriveDebug }).__mapDrive = {
+// Whole bridge lives behind the build-time flag: in the release build the
+// statement below is compiled out, so window.__mapDrive never exists and no
+// setCar/teleport/state harness surface ships (QA handoff 34 R1, handoff 35).
+if (DEBUG_SURFACE) (window as unknown as { __mapDrive: MapDriveDebug }).__mapDrive = {
   teleport: async (lng, lat, headingDeg = 0) => {
     await travelTo(lng, lat, headingDeg);
   },
