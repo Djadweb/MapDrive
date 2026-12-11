@@ -122,8 +122,17 @@ const paris = await loadAnchor('paris', 48.8566, 2.3522);
 
 // Drive smoke: FIRST attempt only, substep odometer (QA P2a). Hold W until
 // odometer advances >=100 m or 240 s wall-clock (headless game time is slow).
+// F1 follow-up route change (report 21): roadlock is set OFF via the debug
+// bridge for this section. Reason: the Paris boot snap lands at the endpoint
+// of a 23 m service segment and road tolerance ends 10 m ahead of the snap
+// heading, so a W-only straight drive with roadlock ON legitimately blocks
+// at ~10 m now that collision works (pre-F1 it ghosted through). The
+// odometer asserts below are unchanged; roadlock ON/OFF behaviour itself is
+// covered by probe-f1 P2/P3. Roadlock is restored ON after the QT-06 blocks.
 phaseName = 'paris-drive';
 {
+  await page.evaluate(() => window.__mapDrive.setRoadLock(false));
+  log('DRIVE route: roadLock=false set via debug bridge before first attempt (see header note)');
   const before = await page.evaluate(() => window.__mapDrive.state());
   let maxTrafficDuringDrive = before.trafficCount;
   await page.keyboard.down('w');
@@ -201,6 +210,8 @@ phaseName = 'qt06-hidden';
   await page.keyboard.up('w');
   check('QT-06 hidden-tab pause (emulated): odometer frozen while hidden', Math.abs(o2 - o1) < 2, `delta=${(o2 - o1).toFixed(2)}m over 4s`);
   snapshotErrors('qt06-hidden');
+  await page.evaluate(() => window.__mapDrive.setRoadLock(true));
+  log('DRIVE route: roadLock=true restored after QT-06 blocks');
 }
 
 // QT-06: geolocation-denied toast (stubbed geolocation error callback).
