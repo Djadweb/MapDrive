@@ -76,6 +76,16 @@ let carId = params.get('car') ?? localStorage.getItem('md_car') ?? CARS[0].id;
 let trips = 0;
 try { trips = Math.max(0, parseInt(localStorage.getItem('md_trips') ?? '0', 10) || 0); } catch { /* keep 0 */ }
 function carUnlocked(car: CarDef) { return trips >= car.unlockTrips; }
+// Boot-lock gating (QA handoff 32 ruling 2, P3): on a non-debug boot, a
+// locked car selected via ?car= or persisted md_car falls back to the
+// Executive Sedan (always unlocked) BEFORE handling/model load, so
+// physics, model and STATE carId all agree. debug=1 boots are the
+// test-harness exemption (ungated pick kept); the debug setCar bridge
+// stays ungated as before. The fallback carId is what persist() then
+// stores as md_car on its next write.
+if (params.get('debug') !== '1' && !carUnlocked(carDefById(carId))) {
+  carId = CARS[0].id;
+}
 physics.setHandling(carDefById(carId).handling);
 let paint: string | null = (params.get('paint') ?? localStorage.getItem('md_paint') ?? '') || null;
 
