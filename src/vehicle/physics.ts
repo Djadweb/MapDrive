@@ -2,8 +2,38 @@ import { clamp, normalizeHeading, type GroundPoint } from '../geo';
 import type { OsmStore } from '../map-data/osm';
 import type { InputState } from '../input';
 
-const TOP_SPEED = 55; // m/s ≈ 198 km/h
 const TOP_REVERSE = -14;
+
+/**
+ * Per-car handling profile fed into this physics (07 §4.1, Route A,
+ * QA handoff 30). Absolutes are derived in config.ts from the contract
+ * multipliers vs the Executive Sedan (top speed 55 m/s × multiplier);
+ * `offRoadCapMps` is the tuned surface-cap target (measured-median
+ * tuning in handoff 31 — the 07 nominal targets are 10.0/8.5/6.5 m/s).
+ * The Sedan profile below is exactly the pre-Route-A shared behaviour
+ * (top 55, accel ×1.00 on base 10.5, brake 16, steer 7/s, yaw 105°/s,
+ * speed sensitivity 0.5) except the off-road cap target, tuned from the
+ * old shared 9 m/s so the measured Sedan median lands in its band.
+ */
+export interface HandlingProfile {
+  topSpeedMps: number;
+  accelMult: number;
+  brakeMult: number;
+  steerRatePerSec: number;
+  yawDegPerSec: number;
+  speedSens: number;
+  offRoadCapMps: number;
+}
+
+export const SEDAN_HANDLING: HandlingProfile = {
+  topSpeedMps: 55,
+  accelMult: 1,
+  brakeMult: 1,
+  steerRatePerSec: 7,
+  yawDegPerSec: 105,
+  speedSens: 0.5,
+  offRoadCapMps: 9.7,
+};
 
 /**
  * Arcade vehicle model ported from the MapLibre-era physics.
@@ -20,7 +50,11 @@ export class VehiclePhysics {
   odometerM = 0;
   steerVis = 0;
   onRoad = true;
-  surfaceCap = TOP_SPEED;
+  surfaceCap = SEDAN_HANDLING.topSpeedMps;
+  /** Active per-car handling (07 §4.1). Set from CarDef via setHandling()
+   *  at boot and on every car change; defaults to the Sedan profile so
+   *  the pre-Route-A behaviour is preserved when never set. */
+  handling: HandlingProfile = { ...SEDAN_HANDLING };
   roadLock: boolean;
   /** Travelled distance / elapsed time since the last enforceMovement check
    *  (F1 fix: checks run every <=0.5 m travelled or <=0.1 s, whichever first,
@@ -44,6 +78,14 @@ export class VehiclePhysics {
     this.roadLock = roadLock;
   }
 
+  /** Switch the active car profile. Resets surfaceCap to the new car's
+   *  top speed so off-road decay starts from a defined value (car
+   *  changes happen stationary / between runs in practice). */
+  setHandling(profile: HandlingProfile) {
+    this.handling = { ...profile };
+    this.surfaceCap = profile.topSpeedMps;
+  }
+
   step(
     dt: number,
     input: InputState,
@@ -59,22 +101,23 @@ export class VehiclePhysics {
     this.ejectedThisStep = false;
     const prev: GroundPoint = { ...this.world };
     const steerTarget = (input.right ? 1 : 0) - (input.left ? 1 : 0);
-    this.steerVis += clamp(steerTarget - this.steerVis, -dt * 7, dt * 7);
+    const h = this.handling;
+    this.steerVis += clamp(steerTarget - this.steerVis, -dt * h.steerRatePerSec, dt * h.steerRatePerSec);
 
     const accelerate = demo ? this.speedMs < 26 : input.accelerate;
     const brake = demo ? false : input.brake;
     const handbrake = demo ? false : input.handbrake;
 
     if (accelerate) {
-      const taper = 1 - clamp(this.speedMs / TOP_SPEED, 0, 1) * 0.78;
-      this.speedMs += 10.5 * taper * dt;
+      const taper = 1 - clamp(this.speedMs / h.topSpeedMps, 0, 1) * 0.78;
+      this.speedMs += 10.5 * h.accelMult * taper * dt;
     }
     if (brake) {
       if (this.speedMs > 0.4) {
-        this.speedMs -= 16 * dt;
+        this.speedMs -= 16 * h.brakeMult * dt;
       } else {
         const taper = 1 - clamp(Math.abs(this.speedMs / TOP_REVERSE), 0, 1) * 0.7;
-        this.speedMs -= 8 * taper * dt;
+        this.speedMs -= 8 * h.brakeMult * taper * dt;
       }
     }
     if (!accelerate && !brake) {
@@ -101,17 +144,17 @@ export class VehiclePhysics {
       }
     }
 
-    const capTarget = this.onRoad ? TOP_SPEED : 9;
+    const capTarget = this.onRoad ? h.topSpeedMps : h.offRoadCapMps;
     this.surfaceCap += (capTarget - this.surfaceCap) * Math.min(1, dt * 1.5);
     if (this.speedMs > this.surfaceCap) {
       this.speedMs = Math.max(this.surfaceCap, this.speedMs - 9 * dt * (this.onRoad ? 0 : 2.2));
     }
-    this.speedMs = clamp(this.speedMs, TOP_REVERSE, TOP_SPEED);
+    this.speedMs = clamp(this.speedMs, TOP_REVERSE, h.topSpeedMps);
 
     const absSpeed = Math.abs(this.speedMs);
-    const speedFactor = clamp(absSpeed / 5, 0, 1) * (1 - 0.5 * clamp(absSpeed / TOP_SPEED, 0, 1));
+    const speedFactor = clamp(absSpeed / 5, 0, 1) * (1 - h.speedSens * clamp(absSpeed / h.topSpeedMps, 0, 1));
     const dirSign = this.speedMs >= 0 ? 1 : -1;
-    const yawDegPerSec = this.steerVis * 105 * speedFactor * dirSign * (handbrake ? 1.55 : 1);
+    const yawDegPerSec = this.steerVis * h.yawDegPerSec * speedFactor * dirSign * (handbrake ? 1.55 : 1);
     this.headingDeg = normalizeHeading(this.headingDeg + yawDegPerSec * dt);
 
     const hRad = (this.headingDeg * Math.PI) / 180;

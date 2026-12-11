@@ -271,6 +271,9 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .car-card img { width: 100%; height: 105px; object-fit: cover; border-radius: 9px; display: block; background: #d7dae0; }
 .car-card .car-name { font-weight: 700; margin-top: 0.5rem; font-size: 0.98rem; }
 .car-card .car-desc { color: var(--muted); font-size: 0.8rem; margin-top: 0.15rem; }
+.car-card .car-stats { color: var(--muted); font-size: 0.74rem; line-height: 1.35; margin-top: 0.25rem; }
+.car-card .car-lock { color: #f0b429; font-size: 0.76rem; font-weight: 700; margin-top: 0.3rem; }
+.car-card.locked img { opacity: 0.55; filter: grayscale(0.6); }
 .car-card .car-credit { color: var(--muted); font-size: 0.66rem; margin-top: 0.3rem; }
 .car-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .car-card:active { transform: scale(0.98); }

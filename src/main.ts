@@ -67,6 +67,16 @@ const physics = new VehiclePhysics(
 );
 const demo = params.get('demo') === '1';
 let carId = params.get('car') ?? localStorage.getItem('md_car') ?? CARS[0].id;
+
+// Completed trips for car unlocks (07 §4.1: Sport at 3, Supercar at 10).
+// On the record: this build has no trip loop yet (vertical-slice scope),
+// so nothing increments md_trips today and it stays 0 — Sport/Supercar
+// therefore read as locked in the garage until trips can be earned.
+// The counter, persistence and lock checks are in place for that loop.
+let trips = 0;
+try { trips = Math.max(0, parseInt(localStorage.getItem('md_trips') ?? '0', 10) || 0); } catch { /* keep 0 */ }
+function carUnlocked(car: CarDef) { return trips >= car.unlockTrips; }
+physics.setHandling(carDefById(carId).handling);
 let paint: string | null = (params.get('paint') ?? localStorage.getItem('md_paint') ?? '') || null;
 
 /** GAME (procedural OSM Three.js city) vs PHOTO (Google 3D Tiles visuals). */
@@ -310,6 +320,7 @@ function persist(force = false) {
   const { lng, lat } = currentLngLat();
   localStorage.setItem('md_pos', JSON.stringify({ lng, lat, zoom: 21, heading: physics.headingDeg }));
   localStorage.setItem('md_car', carId);
+  localStorage.setItem('md_trips', String(trips));
   localStorage.setItem('md_paint', paint ?? '');
   localStorage.setItem('md_cam', camController.mode);
   localStorage.setItem('md_renderMode', renderMode);
@@ -628,8 +639,9 @@ function buildGarage() {
   const list = $('carList');
   list.innerHTML = '';
   for (const car of CARS) {
+    const unlocked = carUnlocked(car);
     const card = document.createElement('button');
-    card.className = 'car-card' + (car.id === carId ? ' selected' : '');
+    card.className = 'car-card' + (car.id === carId ? ' selected' : '') + (unlocked ? '' : ' locked');
     const img = document.createElement('img');
     img.src = `${import.meta.env.BASE_URL}${car.preview}`;
     img.alt = car.name;
@@ -640,12 +652,31 @@ function buildGarage() {
     const desc = document.createElement('div');
     desc.className = 'car-desc';
     desc.textContent = car.desc;
+    // Handling in plain words from the same CarDef stats physics uses
+    // (07 §4.1): top speed derives from the top-speed multiplier,
+    // grip wording is the car's steering-feel text. No invented stats.
+    const stats = document.createElement('div');
+    stats.className = 'car-stats';
+    const topKmh = Math.round(car.handling.topSpeedMps * 3.6);
+    stats.textContent = `Top speed about ${topKmh} km/h · Acceleration: ${car.accelWord} · Grip: ${car.steeringFeel}`;
+    card.append(img, name, desc, stats);
+    if (!unlocked) {
+      const lock = document.createElement('div');
+      lock.className = 'car-lock';
+      lock.textContent = `Locked — complete ${car.unlockTrips} trips to unlock`;
+      card.appendChild(lock);
+    }
     const credit = document.createElement('div');
     credit.className = 'car-credit';
     credit.textContent = car.credit;
-    card.append(img, name, desc, credit);
+    card.appendChild(credit);
     card.addEventListener('click', () => {
+      if (!carUnlocked(car)) {
+        toast(`Locked — complete ${car.unlockTrips} trips to unlock the ${car.name}`);
+        return;
+      }
       carId = car.id;
+      physics.setHandling(car.handling);
       persist(true);
       void carModel.load(car).then(() => {
         if (paint) carModel.setPaint(paint);
@@ -832,8 +863,13 @@ interface MapDriveDebug {
     await travelTo(lng, lat, headingDeg);
   },
   setCar: (id: string) => {
+    // Debug/test harness surface (window.__mapDrive, used by the CG
+    // probes): switches car including its handling profile WITHOUT the
+    // garage trip lock. The player-facing garage click path enforces
+    // carUnlocked(); this bridge is not reachable from normal play.
     const def = carDefById(id);
     carId = def.id;
+    physics.setHandling(def.handling);
     void carModel.load(def).then(() => { if (paint) carModel.setPaint(paint); });
   },
   setZoomBias: (v: number) => { camController.distBias = v; },
@@ -852,6 +888,9 @@ interface MapDriveDebug {
     roadLock: physics.roadLock,
     camMode: camController.mode,
     carId,
+    trips,
+    carUnlocked: carUnlocked(carDefById(carId)),
+    handling: { ...carDefById(carId).handling },
     paint,
     renderMode,
     photoStatus: world.photoStatus,

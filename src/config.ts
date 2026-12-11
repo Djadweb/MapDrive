@@ -1,3 +1,14 @@
+import type { HandlingProfile } from './vehicle/physics';
+
+/**
+ * Per-car handling (07 §4.1, Route A). The multipliers vs the Executive
+ * Sedan (1.00) are the contract; absolutes derive as 55 m/s × top-speed
+ * multiplier. `offRoadCapSpecMps` is the 07 nominal off-road target;
+ * `handling.offRoadCapMps` is the tuned cap target actually fed to
+ * physics (surfaceCap decays from top speed, so the measured median
+ * sits above the target — tuning per QA handoff 30, evidence in
+ * handoff 31). Garage plain words come from the 07 table text only.
+ */
 export interface CarDef {
   id: string;
   name: string;
@@ -7,6 +18,37 @@ export interface CarDef {
   paintMaterial: string;
   paintLabel: string;
   credit: string;
+  topSpeedMult: number;
+  accelMult: number;
+  brakeMult: number;
+  /** 07 steering-feel wording, shown in the garage as the Grip line. */
+  steeringFeel: string;
+  /** Plain accel wording for the garage, from the 07 character text. */
+  accelWord: string;
+  offRoadCapSpecMps: number;
+  /** Completed trips needed to unlock (0 = always available). */
+  unlockTrips: number;
+  handling: HandlingProfile;
+}
+
+function handlingProfile(
+  topSpeedMult: number,
+  accelMult: number,
+  brakeMult: number,
+  steerRatePerSec: number,
+  yawDegPerSec: number,
+  speedSens: number,
+  offRoadCapMps: number,
+): HandlingProfile {
+  return {
+    topSpeedMps: 55 * topSpeedMult,
+    accelMult,
+    brakeMult,
+    steerRatePerSec,
+    yawDegPerSec,
+    speedSens,
+    offRoadCapMps,
+  };
 }
 
 export const CARS: CarDef[] = [
@@ -19,6 +61,14 @@ export const CARS: CarDef[] = [
     paintMaterial: 'Paint_Blue',
     paintLabel: 'Blue',
     credit: '"Executive Sedan" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0',
+    topSpeedMult: 1.0,
+    accelMult: 1.0,
+    brakeMult: 1.0,
+    steeringFeel: 'Calm, forgiving at speed',
+    accelWord: 'Gentle and comfortable',
+    offRoadCapSpecMps: 10.0,
+    unlockTrips: 0,
+    handling: handlingProfile(1.0, 1.0, 1.0, 7, 105, 0.5, 9.7),
   },
   {
     id: 'sport-sedan',
@@ -29,6 +79,14 @@ export const CARS: CarDef[] = [
     paintMaterial: 'Paint_Grey',
     paintLabel: 'Grey',
     credit: '"Sport Sedan" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0',
+    topSpeedMult: 1.1,
+    accelMult: 1.15,
+    brakeMult: 1.1,
+    steeringFeel: 'Quicker turn-in, mild speed sensitivity',
+    accelWord: 'Quicker off the line',
+    offRoadCapSpecMps: 8.5,
+    unlockTrips: 3,
+    handling: handlingProfile(1.1, 1.15, 1.1, 8.5, 120, 0.6, 8.15),
   },
   {
     id: 'mid-engine-supercar',
@@ -39,6 +97,14 @@ export const CARS: CarDef[] = [
     paintMaterial: 'Paint_Yellow',
     paintLabel: 'Yellow',
     credit: '"Mid-Engine Supercar" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0',
+    topSpeedMult: 1.24,
+    accelMult: 1.35,
+    brakeMult: 1.15,
+    steeringFeel: 'Sharpest yaw, noticeable speed sensitivity',
+    accelWord: 'Fastest off the line',
+    offRoadCapSpecMps: 6.5,
+    unlockTrips: 10,
+    handling: handlingProfile(1.24, 1.35, 1.15, 10, 140, 0.7, 6.1),
   },
 ];
 
