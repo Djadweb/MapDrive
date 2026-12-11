@@ -185,8 +185,31 @@ async function drivePhase(cfg) {
     }
     // Waypoint pursuit (rig): steer to current waypoint, advance within
     // cfg.wpAdvanceM (default 15m); deadband cfg.deadbandDeg (default 5deg).
+    // cfg.lookaheadM (attempt 5): instead steer at the point cfg.lookaheadM
+    // metres ahead of the car's closest point on the waypoint polyline
+    // (smooths bang-bang corrections; assertions unchanged).
     while (wpIdx < waypoints.length - 1 && haversineM(ll, waypoints[wpIdx]) < (cfg.wpAdvanceM ?? 15)) wpIdx++;
-    const curTarget = waypoints[wpIdx];
+    let curTarget = waypoints[wpIdx];
+    if (cfg.lookaheadM && waypoints.length > 1) {
+      let bestS = 0, bestD = Infinity, acc = 0;
+      for (let i = 0; i + 1 < waypoints.length; i++) {
+        const a = waypoints[i], b = waypoints[i + 1];
+        const segLen = haversineM(a, b);
+        const pr = projAlong(ll, a, b);
+        const alongClamped = Math.max(0, Math.min(segLen, pr.along));
+        const cp = pointAlong(a, b, alongClamped);
+        const d = haversineM(ll, cp);
+        if (d < bestD) { bestD = d; bestS = acc + alongClamped; }
+        acc += segLen;
+      }
+      let sLeft = bestS + cfg.lookaheadM;
+      for (let i = 0; i + 1 < waypoints.length; i++) {
+        const segLen = haversineM(waypoints[i], waypoints[i + 1]);
+        if (sLeft <= segLen) { curTarget = pointAlong(waypoints[i], waypoints[i + 1], sLeft); break; }
+        sLeft -= segLen;
+        if (i + 2 === waypoints.length) curTarget = waypoints[waypoints.length - 1];
+      }
+    }
     const desired = bearingDeg(ll, curTarget);
     const err = angErr(desired, st.headingDeg);
     const deadband = cfg.deadbandDeg ?? 5;
@@ -302,7 +325,9 @@ const rig = await drivePhase({
   // Attempt-4 steering refinement (flagged for QA, assertions unchanged):
   // tighter deadband/advance so the DRIVEN path tracks the walk straightness
   // (attempt-3 driven maxTurn 6.9deg was pursuit weaving at deadband 5deg).
-  deadbandDeg: 2, wpAdvanceM: 10,
+  // Attempt-4 result: WORSE (22.0deg, bang-bang chatter at deadband 2deg) —
+  // superseded by attempt-5 lookahead pursuit below (deadband back to 5deg).
+  deadbandDeg: 5, wpAdvanceM: 15, lookaheadM: 25,
 });
 {
   const { samples, st0 } = rig;
