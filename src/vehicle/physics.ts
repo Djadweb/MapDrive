@@ -71,8 +71,13 @@ export class VehiclePhysics {
   /** Set by the spawn-inside eject in enforceMovement; step() must not count
    *  the eject displacement as driven distance in the odometer. */
   private ejectedThisStep = false;
+  /** True when this step's final position was reverted specifically because
+   *  road lock blocked leaving the road (never for building blocks). Cleared
+   *  at the top of every step, so it is an edge-like one-step signal for the
+   *  WD-05 explainer (07 §4.4, handoff 35). */
+  roadLockBlockedThisStep = false;
 
-  constructor(world: GroundPoint, headingDeg: number, roadLock = true) {
+  constructor(world: GroundPoint, headingDeg: number, roadLock = false) {
     this.world = world;
     this.headingDeg = normalizeHeading(headingDeg);
     this.roadLock = roadLock;
@@ -99,6 +104,7 @@ export class VehiclePhysics {
       this.moveCheckTimeS = 0;
     }
     this.ejectedThisStep = false;
+    this.roadLockBlockedThisStep = false;
     const prev: GroundPoint = { ...this.world };
     const steerTarget = (input.right ? 1 : 0) - (input.left ? 1 : 0);
     const h = this.handling;
@@ -250,5 +256,8 @@ export class VehiclePhysics {
     // blocked candidate tested above.
     this.onRoad = this.check(base, store).onRoad;
     this.speedMs = 0;
+    // Only the road-lock cause raises the explainer signal: a building block
+    // (res.blocked) and a slide along the edge never do (handoff 35 §1).
+    this.roadLockBlockedThisStep = this.roadLock && !res.blocked && !res.onRoad;
   }
 }

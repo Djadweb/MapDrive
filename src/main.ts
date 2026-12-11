@@ -67,11 +67,36 @@ const startPos = initialPosition();
 let frameEpoch = 1;
 let frame = new GeoFrame(startPos.lng, startPos.lat, frameEpoch);
 
+// Road lock (07 §4.4, Game Designer spec handoff 35): assist is OFF for new
+// players; saved value wins; pre-change saves migrate once; ?roadlock= is a
+// session-only test override that is never written back.
+const ROADLOCK_KEY = 'md_roadlock';
+const ROADLOCK_VER_KEY = 'md_roadlock_v'; // '2' = post-change rule
+const ROADLOCK_EXPLAINED_KEY = 'md_roadlock_explained';
+const roadLockOverrideActive = params.has('roadlock');
+
+function resolveRoadLock(): boolean {
+  if (localStorage.getItem(ROADLOCK_VER_KEY) !== '2') {
+    // Pre-change saves wrote '1' for both the old default and a real choice,
+    // so intent cannot be proven: migrate once to OFF (07 §4.4). Cost stated
+    // in handoff 38: a player who had deliberately enabled the assist is
+    // migrated to OFF once, and can re-enable it with one tap.
+    localStorage.setItem(ROADLOCK_KEY, '0');
+    localStorage.setItem(ROADLOCK_VER_KEY, '2');
+  }
+  const param = params.get('roadlock');
+  if (param === '1') return true;
+  if (param === '0') return false;
+  return localStorage.getItem(ROADLOCK_KEY) === '1'; // absent => OFF
+}
+
 const physics = new VehiclePhysics(
   frame.anchorGround,
   normalizeHeading(startPos.heading),
-  (params.get('roadlock') ?? localStorage.getItem('md_roadlock') ?? '1') !== '0',
+  resolveRoadLock(),
 );
+/** WD-05 explainer state: persisted once per save profile (handoff 35 §3). */
+let roadLockExplained = localStorage.getItem(ROADLOCK_EXPLAINED_KEY) === '1';
 const demo = params.get('demo') === '1';
 let carId = params.get('car') ?? localStorage.getItem('md_car') ?? CARS[0].id;
 // Unknown ids resolve to the default car (carDefById fallback) — normalise
@@ -347,7 +372,9 @@ function persist(force = false) {
   localStorage.setItem('md_paint', paint ?? '');
   localStorage.setItem('md_cam', camController.mode);
   localStorage.setItem('md_renderMode', renderMode);
-  localStorage.setItem('md_roadlock', physics.roadLock ? '1' : '0');
+  // A ?roadlock= test override is session-only: never write it back, or one
+  // test boot would silently re-default the tester's profile (handoff 35 §2).
+  if (!roadLockOverrideActive) localStorage.setItem('md_roadlock', physics.roadLock ? '1' : '0');
   try {
     history.replaceState(null, '', `#${lat.toFixed(5)},${lng.toFixed(5)},21`);
   } catch { /* file:// etc */ }
@@ -616,16 +643,23 @@ $('btnSound').addEventListener('click', () => {
   toast(audio.muted ? 'Sound off' : 'Sound on');
 });
 
-function setRoadLock(v: boolean, announce = false) {
+function setRoadLock(v: boolean, announce = false, persist = true) {
   physics.roadLock = v;
-  localStorage.setItem('md_roadlock', v ? '1' : '0');
+  if (persist) {
+    localStorage.setItem('md_roadlock', v ? '1' : '0');
+    // Mark the post-change rule on every real toggle, so a player who touches
+    // the setting after migration is never re-migrated (handoff 35 §2).
+    localStorage.setItem('md_roadlock_v', '2');
+  }
   const b = $('btnRoadLock');
   b.classList.toggle('off', !v);
   b.setAttribute('aria-pressed', String(v));
   if (announce) toast(v ? 'Road lock on — the car stays on roads' : 'Road lock off — free driving anywhere');
 }
 $('btnRoadLock').addEventListener('click', () => setRoadLock(!physics.roadLock, true));
-setRoadLock(physics.roadLock);
+// Init: do not persist the resolved value when a session-only URL override is
+// active (params.get('roadlock') !== null).
+setRoadLock(physics.roadLock, false, !roadLockOverrideActive);
 
 $('btnLocate').addEventListener('click', () => {
   if (!navigator.geolocation) { toast('Geolocation is not available in this browser.'); return; }
@@ -811,6 +845,13 @@ function mainLoop(now: number) {
   let iter = 0;
   while (accumulator >= STEP && iter < 20) {
     physics.step(STEP, input.state, store, demo, (w) => world.heightAtGame(w));
+    // WD-05 explainer (07 §4.4, handoff 35 §3): once per save profile, only
+    // on a real road-lock revert, never on boot/settings/toggle or buildings.
+    if (physics.roadLockBlockedThisStep && !roadLockExplained) {
+      toast('Road lock is on, so the car stays on roads. Turn it off any time to drive anywhere.');
+      roadLockExplained = true;
+      localStorage.setItem(ROADLOCK_EXPLAINED_KEY, '1');
+    }
     accumulator -= STEP;
     iter++;
   }
@@ -912,6 +953,7 @@ if (DEBUG_SURFACE) (window as unknown as { __mapDrive: MapDriveDebug }).__mapDri
     steerVis: physics.steerVis,
     onRoad: physics.onRoad,
     roadLock: physics.roadLock,
+    roadLockExplained,
     camMode: camController.mode,
     carId,
     trips,
