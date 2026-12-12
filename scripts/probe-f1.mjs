@@ -565,6 +565,15 @@ if (pTarget) {
   check('P5 off-road cap: decays to <=36km/h while still travelling >=15m past first false (not a collision stop)',
     decayIdx >= 0,
     `decayIdx=${decayIdx} odomAtFirstFalse=${r.samples[firstFalseIdx]?.odomD}m odomAtDecay=${decayIdx >= 0 ? r.samples[decayIdx].odomD : null}m kmhAtDecay=${decayIdx >= 0 ? r.samples[decayIdx].kmh : null} falseSamples=${falses.length} kmhFirst=${falses[0]?.kmh} kmhLast=${falses[falses.length - 1]?.kmh}`);
+  // Handoff 48: leaving the road under throttle must not add speed while the
+  // eased surfaceCap falls. The first off-road sample is the reference; +1 km/h
+  // covers one sampling/flag-latch step, not a real acceleration peak.
+  const firstFalseKmh = r.samples[firstFalseIdx]?.kmh ?? null;
+  const offRoadSamples = r.samples.filter((s, i) => i >= firstFalseIdx && !s.onRoad);
+  const offRoadPeak = Math.max(0, ...offRoadSamples.map((s) => s.kmh));
+  check('P5 off-road cap: no off-road sample exceeds the first off-road speed by >1km/h (no post-exit peak)',
+    firstFalseIdx >= 0 && offRoadSamples.length > 0 && offRoadPeak <= firstFalseKmh + 1,
+    `firstFalseIdx=${firstFalseIdx} firstFalseKmh=${firstFalseKmh} offRoadPeak=${offRoadPeak} delta=${firstFalseKmh === null ? null : offRoadPeak - firstFalseKmh} offRoadSamples=${offRoadSamples.length}`);
   check('P5 HUD surface reads off-road while onRoad=false', r.hudOffSeen === true, `hudOffSeen=${r.hudOffSeen}`);
   await shot(path.join(shotsDir, 'f1-cap.png'));
 }
