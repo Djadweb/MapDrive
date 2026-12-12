@@ -42,6 +42,8 @@ function run(steps, store, roadLock, start = { x: 0, y: 0 }, heading = 0) {
     isNearRoad: (w) => w.x <= 5 && w.y <= 5,
     buildingDepth: () => 0,
     buildingExit: () => null,
+    bodyBuildingRectDepth: () => 0,
+    bodyRectExit: () => null,
   };
   const { trace } = run(1200, store, true, { x: 4.9, y: 4.9 }, 45);
   const firstFlag = trace.find((t) => t.flag);
@@ -59,6 +61,8 @@ function run(steps, store, roadLock, start = { x: 0, y: 0 }, heading = 0) {
     isNearRoad: (w) => w.x <= 5 && w.y <= 5,
     buildingDepth: () => 0,
     buildingExit: () => null,
+    bodyBuildingRectDepth: () => 0,
+    bodyRectExit: () => null,
   };
   const p = new VehiclePhysics({ x: 4.9, y: 4.9 }, 45, true);
   let atBlock = false;
@@ -82,6 +86,8 @@ function run(steps, store, roadLock, start = { x: 0, y: 0 }, heading = 0) {
     isNearRoad: () => true,
     buildingDepth: (w) => (inside(w) ? 1 : 0),
     buildingExit: () => ({ x: 1.9, y: 1.9 }),
+    bodyBuildingRectDepth: (at) => (inside(at) ? 1 : 0),
+    bodyRectExit: () => ({ x: 1.9, y: 1.9 }),
   };
   const { trace } = run(1200, store, true, { x: 1.5, y: 1.5 }, 45);
   const stopped = trace.filter((t) => t.v === 0);
@@ -97,6 +103,8 @@ function run(steps, store, roadLock, start = { x: 0, y: 0 }, heading = 0) {
     isNearRoad: (w) => w.y <= 5,
     buildingDepth: () => 0,
     buildingExit: () => null,
+    bodyBuildingRectDepth: () => 0,
+    bodyRectExit: () => null,
   };
   const { trace } = run(900, store, true, { x: 0, y: 4.9 }, 45);
   const last = trace[trace.length - 1];
@@ -114,3 +122,4 @@ fs.mkdirSync(path.dirname(outLogPath), { recursive: true });
 fs.writeFileSync(outLogPath, lines.join('\n') + '\n');
 if (failures.length) { console.error(`\n${failures.length} FAILURES: ${failures.join('; ')}`); process.exit(1); }
 console.log('\nROADLOCK SIGNAL CHECK COMPLETE');
+
