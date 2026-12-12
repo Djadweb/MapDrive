@@ -302,6 +302,12 @@ const input = new Input();
 const audio = new EngineAudio();
 
 let loadingDone = false;
+let lastReady = 0;
+let lastProgress = performance.now();
+/** After a teleport, suppress the "still loading — retrying" stream banner
+ *  for a few seconds so the player isn't greeted with an error message the
+ *  moment they arrive in a new city while background cells finish streaming. */
+let travelGraceUntil = 0;
 function finishLoading() {
   if (loadingDone) return;
   loadingDone = true;
@@ -317,25 +323,52 @@ function showLoadError(message: string) {
 // Replaces the old blind 15 s removal (08 section 3.6): if the centre cell
 // still is not ready, surface the error + Retry instead of dropping the card.
 window.setTimeout(() => {
-  if (!loadingDone && !world.streamStatus().centreReady) {
-    showLoadError('Map data is taking a long time to load — check your connection, then retry.');
+  if (!loadingDone) {
+    const s = world.streamStatus();
+    const allDone = s.desired > 0 && s.ready + s.failed.length >= s.desired;
+    if (allDone) return;
+    // Stall detector: only surface the error if nothing has loaded for 10 s.
+    // On a slow-but-progressing ring show a neutral message instead of a
+    // premature error that the boot fallback then replaces (handoff 51 §3).
+    const stalled = performance.now() - lastProgress > 10000;
+    if (stalled) {
+      showLoadError('Map data is taking a long time to load — check your connection, then retry.');
+    } else {
+      loadText.textContent = 'Still loading the world…';
+    }
   }
 }, 15000);
 
 const streamBanner = $('streamStatus');
 const streamText = $('streamText');
 world.onStreamStatus = (s: StreamStatus) => {
+  if (s.ready > lastReady) {
+    lastReady = s.ready;
+    lastProgress = performance.now();
+  }
   if (s.failed.length) {
     streamText.textContent = `Map data incomplete (${s.failed[0].reason})`;
     streamBanner.hidden = false;
-  } else if (s.retrying && loadingDone) {
-    streamText.textContent = 'Some streets are still loading — retrying…';
-    streamBanner.hidden = false;
+  } else if (s.retrying && loadingDone && performance.now() > travelGraceUntil) {
+    // Only surface the retry banner when the ring is actually stalled
+    // (no cells becoming ready for 10 s). A slow-but-progressing ring
+    // just shows a neutral loading line instead of an error.
+    const stalled = performance.now() - lastProgress > 10000;
+    if (stalled) {
+      streamText.textContent = 'Some streets are still loading — retrying…';
+      streamBanner.hidden = false;
+    } else {
+      streamText.textContent = 'Streets loading…';
+      streamBanner.hidden = false;
+    }
   } else {
     streamBanner.hidden = true;
   }
   if (!loadingDone) {
-    if (s.centreReady) {
+    const allDone = s.desired > 0 && s.ready + s.failed.length >= s.desired;
+    if (allDone) {
+      // Roads and buildings for the whole ring are ready (or failed): the
+      // world is complete before the game opens, so no mid-drive pop-in.
       finishLoading();
     } else {
       const c = OsmStore.cellOf(physics.world);
@@ -444,7 +477,9 @@ void (async () => {
   ensureSpawnHeading();
   camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, frame);
   booted = true;
-  if (world.streamStatus().centreReady) finishLoading();
+  const s = world.streamStatus();
+  const allDone = s.desired > 0 && s.ready + s.failed.length >= s.desired;
+  if (allDone) finishLoading();
 })();
 
 // ---------------------------------------------------------------- persistence + place name
@@ -511,13 +546,14 @@ async function travelTo(lng: number, lat: number, headingDeg?: number, label?: s
   physics.speedMs = 0;
   world.rebase(frame);
   geoCenter = null;
-  await world.ensureArea(physics.world, 1);
-  // rebase() cleared the store; wait for the new area's roads (and a 3x3
-  // core) before snapping, or snapToRoad returns null and the car stays at
-  // the raw anchor, off-road.
+  await world.ensureArea(physics.world, quality.chunkRadiusCells);
+  // rebase() cleared the store; wait for the full ring before snapping, or
+  // snapToRoad returns null and the car stays at the raw anchor, off-road.
+  // Waiting for every cell (ready or failed) keeps the stream banner from
+  // showing "still loading — retrying" right after you teleport to a new city.
   for (let attempt = 0; attempt < 100; attempt++) {
     const info = world.streamInfo();
-    if (store.allRoadSegments().length > 0 && info.ready >= Math.min(info.desired, 9)) break;
+    if (store.allRoadSegments().length > 0 && info.desired > 0 && info.ready + info.failed.length >= info.desired) break;
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
   snapNow(true);
@@ -528,6 +564,9 @@ async function travelTo(lng: number, lat: number, headingDeg?: number, label?: s
   persist(true);
   void updatePlaceName(true);
   if (label) toast(`Driving in ${label}`);
+  // Don't flash the "still loading — retrying" banner while background cells
+  // finish streaming after the teleport.
+  travelGraceUntil = performance.now() + 5000;
 }
 
 function presetTravel(p: { name: string; lng: number; lat: number }) {
