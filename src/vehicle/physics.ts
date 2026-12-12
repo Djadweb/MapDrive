@@ -4,6 +4,14 @@ import type { InputState } from '../input';
 
 const TOP_REVERSE = -14;
 
+/** Car body used for building collision: a capsule along the heading.
+ *  Circles at these stations with BODY_HALF_WIDTH radius cover the full
+ *  4.7 x 1.96 m rectangle (all three cars are within a few cm of it), so no
+ *  part of the body, not only the centre point, can enter a wall. */
+const BODY_HALF_LEN = 2.35;
+const BODY_HALF_WIDTH = 0.98;
+const BODY_STATIONS = [1, 0.5, 0, -0.5, -1];
+
 /**
  * Per-car handling profile fed into this physics (07 §4.1, Route A,
  * QA handoff 30). Absolutes are derived in config.ts from the contract
@@ -76,6 +84,8 @@ export class VehiclePhysics {
    *  at the top of every step, so it is an edge-like one-step signal for the
    *  WD-05 explainer (07 §4.4, handoff 35). */
   roadLockBlockedThisStep = false;
+  /** Debug: spawn-inside ejections performed (should stay 0 at boot). */
+  ejectCount = 0;
 
   constructor(world: GroundPoint, headingDeg: number, roadLock = false) {
     this.world = world;
@@ -176,42 +186,56 @@ export class VehiclePhysics {
   }
 
   private check(w: GroundPoint, store: OsmStore): { blocked: boolean; onRoad: boolean } {
-    return { blocked: store.insideBuilding(w), onRoad: store.isNearRoad(w) };
+    return { blocked: this.bodyDepth(w, store) > 0, onRoad: store.isNearRoad(w) };
+  }
+
+  /** Body sample points at `at` for the current heading. */
+  private bodyPoints(at: GroundPoint): GroundPoint[] {
+    const rad = (this.headingDeg * Math.PI) / 180;
+    const fx = Math.sin(rad), fy = Math.cos(rad);
+    return BODY_STATIONS.map((s) => ({ x: at.x + fx * s * BODY_HALF_LEN, y: at.y + fy * s * BODY_HALF_LEN }));
+  }
+
+  /** Worst penetration of the car body into any building footprint (m). */
+  private bodyDepth(at: GroundPoint, store: OsmStore): number {
+    return store.bodyBuildingDepth(this.bodyPoints(at), BODY_HALF_WIDTH);
   }
 
   private enforceMovement(prev: GroundPoint, store: OsmStore, dt: number) {
     const cand = this.world;
-    // Building safety every substep (cheap bbox scan in buildingDepth):
-    // a candidate inside a footprint slides along the face from the
-    // previous substep position (outside by induction) or reverts to it,
-    // so penetration past a face is at most one substep of travel. The
-    // road scan below stays throttled. Escape rule: a car that starts the
-    // substep already inside (snap-spawned before its cell loaded) may
-    // keep moving while its penetration depth strictly decreases.
-    const candDepth = store.buildingDepth(cand);
+    // Whole-body building safety every substep: the capsule test above keeps
+    // the bumpers and sides out of walls, where the old centre-point test let
+    // the nose sink ~2 m into a façade before the centre reached it. A
+    // blocked candidate slides along the face from the previous substep
+    // position (outside by induction) or reverts to it, so penetration is at
+    // most one substep of travel. Escape rule: a car that starts the substep
+    // already overlapping (snap-spawned before its cell loaded) may keep
+    // moving while its penetration depth strictly decreases.
+    const candDepth = this.bodyDepth(cand, store);
     let escaping = false;
     if (candDepth > 0) {
-      const prevDepth = store.buildingDepth(prev);
+      const prevDepth = this.bodyDepth(prev, store);
       escaping = prevDepth > 0 && candDepth < prevDepth;
       if (!escaping) {
         const slideX: GroundPoint = { x: cand.x, y: prev.y };
-        if (store.buildingDepth(slideX) === 0) { this.world = slideX; return; }
+        if (this.bodyDepth(slideX, store) === 0) { this.world = slideX; return; }
         const slideY: GroundPoint = { x: prev.x, y: cand.y };
-        if (store.buildingDepth(slideY) === 0) { this.world = slideY; return; }
-        // Spawn-inside rescue: the car started this substep already inside
-        // a footprint (boot snap ran before the cell containing the
-        // building loaded, so the snap guard could not see it). When the
+        if (this.bodyDepth(slideY, store) === 0) { this.world = slideY; return; }
+        // Spawn-inside rescue: the car started this substep already
+        // overlapping a footprint (boot snap ran before the cell containing
+        // the building loaded, so the snap guard could not see it). When the
         // snap heading does not decrease depth, escape-by-driving is
         // impossible and reverting to prev would trap the car inside
-        // forever (speed reset every substep). Eject to the nearest
-        // outside point instead. Only fires when prev was already inside,
-        // so approach-from-outside collision (never inside) is unchanged.
+        // forever (speed reset every substep). Eject far enough out that the
+        // whole body clears the wall. Only fires when prev was already
+        // overlapping, so approach-from-outside collision is unchanged.
         if (prevDepth > 0) {
-          const exit = store.buildingExit(prev);
+          const exit = store.buildingExit(prev, BODY_HALF_WIDTH + 0.15);
           if (exit) {
             this.world = exit;
             this.speedMs = 0;
             this.ejectedThisStep = true;
+            this.ejectCount++;
             this.lastGoodPos = null;
             this.moveCheckDistM = 0;
             this.moveCheckTimeS = 0;

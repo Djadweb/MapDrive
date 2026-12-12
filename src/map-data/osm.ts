@@ -344,13 +344,49 @@ export class OsmStore {
     return best === Infinity ? 0 : best;
   }
 
+  /**
+   * Penetration depth (m) of a vehicle body against building footprints.
+   * `points` approximates the body (a capsule: samples along the centreline),
+   * `radius` its half width. 0 when every sample clears every footprint by at
+   * least `radius`; otherwise the worst overlap, with points inside a
+   * footprint counted as radius + distance-to-nearest-edge. Used by physics so
+   * the whole car is kept out of walls, not just its centre point.
+   */
+  bodyBuildingDepth(points: GroundPoint[], radius: number): number {
+    this.ensureIndex();
+    let worst = 0;
+    for (const b of this.buildingList) {
+      let near = false;
+      for (const p of points) {
+        if (p.x >= b.minX - radius && p.x <= b.maxX + radius && p.y >= b.minY - radius && p.y <= b.maxY + radius) {
+          near = true;
+          break;
+        }
+      }
+      if (!near) continue;
+      for (const p of points) {
+        if (p.x < b.minX - radius || p.x > b.maxX + radius || p.y < b.minY - radius || p.y > b.maxY + radius) continue;
+        let edge = Infinity;
+        for (let i = 0, j = b.polygon.length - 1; i < b.polygon.length; j = i++) {
+          const d = distPtSeg(p.x, p.y, b.polygon[j].x, b.polygon[j].y, b.polygon[i].x, b.polygon[i].y);
+          if (d < edge) edge = d;
+        }
+        if (!Number.isFinite(edge)) continue;
+        const inside = pointInRing(p.x, p.y, b.polygon);
+        const depth = inside ? radius + edge : Math.max(0, radius - edge);
+        if (depth > worst) worst = depth;
+      }
+    }
+    return worst;
+  }
+
   /** Nearest point outside every footprint for a point inside one (closest
    *  point on a containing polygon's edges, nudged 0.6 m outward), or null
    *  when `w` is not inside any building. Used by the physics spawn-inside
    *  rescue: a boot snap can land inside a footprint whose cell had not
    *  loaded at snap time, and heading-based escape cannot free the car
    *  when the snap heading does not decrease penetration depth. */
-  buildingExit(w: GroundPoint): GroundPoint | null {
+  buildingExit(w: GroundPoint, padding = 0.6): GroundPoint | null {
     this.ensureIndex();
     let bestD = Infinity;
     let bcx = 0, bcy = 0, bax = 0, bay = 0, bbx = 0, bby = 0;
@@ -374,7 +410,7 @@ export class OsmStore {
     if (len === 0) return null;
     const nx = -ey / len, ny = ex / len;
     for (const s of [1, -1]) {
-      const cand: GroundPoint = { x: bcx + nx * s * 0.6, y: bcy + ny * s * 0.6 };
+      const cand: GroundPoint = { x: bcx + nx * s * padding, y: bcy + ny * s * padding };
       if (this.buildingDepth(cand) === 0) return cand;
     }
     return null;
@@ -400,6 +436,11 @@ export class OsmStore {
     let bestPoint: GroundPoint | null = null;
     let bestHeading = 0;
     let bestDist = Infinity;
+    // Candidates kept for the clearance pass: score, projection and heading.
+    // The first clear one wins, so a point whose road runs too close to a wall
+    // (the whole 1.96 m car body would overlap) is skipped instead of spawning
+    // the car half-inside a façade.
+    const cands: { score: number; d: number; point: GroundPoint; heading: number }[] = [];
     for (const s of this.segCache) {
       const mx = (s.ax + s.bx) / 2 - target.x;
       const my = (s.ay + s.by) / 2 - target.y;
@@ -418,14 +459,34 @@ export class OsmStore {
       // would start wedged inside the building). Only tested for a point
       // that would otherwise become the new best.
       if (score < bestScore && this.insideBuilding({ x: px, y: py })) continue;
+      const candHeading = normalizeHeading((Math.atan2(vx, vy) * 180) / Math.PI);
+      cands.push({ score, d, point: { x: px, y: py }, heading: candHeading });
       if (score < bestScore) {
         bestScore = score;
         bestDist = d;
         bestPoint = { x: px, y: py };
-        bestHeading = normalizeHeading((Math.atan2(vx, vy) * 180) / Math.PI);
+        bestHeading = candHeading;
       }
     }
     if (!bestPoint || bestDist > 500) return null;
+    // Whole-body clearance: the nearest candidate whose road point leaves at
+    // least half a car width to every footprint. Falls back to the best point
+    // when every candidate is tight (better a tight spawn than none).
+    cands.sort((a, b) => a.score - b.score);
+    const clear = cands.find((c) => {
+      const rad = (c.heading * Math.PI) / 180;
+      const fx = Math.sin(rad), fy = Math.cos(rad);
+      const body = [1, 0.5, 0, -0.5, -1].map((s) => ({
+        x: c.point.x + fx * s * 2.35,
+        y: c.point.y + fy * s * 2.35,
+      }));
+      return this.bodyBuildingDepth(body, 0.98) === 0;
+    });
+    if (clear) {
+      bestPoint = clear.point;
+      bestHeading = clear.heading;
+      bestDist = clear.d;
+    }
     const angDiff = (a: number, b: number) => Math.abs(((a - b + 540) % 360) - 180);
     const headingDeg = angDiff(bestHeading, desiredHeadingDeg) <= angDiff(normalizeHeading(bestHeading + 180), desiredHeadingDeg)
       ? bestHeading

@@ -351,6 +351,32 @@ function snapNow(alignHeading: boolean) {
   return true;
 }
 
+/** Debug: true when the boot snap found a road. */
+let bootSnapped = false;
+/** Debug: ground point right after the boot snap (null until it runs). */
+let bootSnapGround: GroundPoint | null = null;
+/** Debug: capsule clear at the boot snap point. */
+let bootClear: boolean | null = null;
+/** Physics stays frozen until the boot snap has placed the car on a road. */
+let booted = false;
+
+/**
+ * Boot-only spawn guard: if the snapped heading points into a wall within
+ * 12 m and the opposite way is clear, face the opposite way. Uses the same
+ * body radius as physics, so it agrees with where the car can actually go.
+ */
+function ensureSpawnHeading() {
+  const clear = (headingDeg: number) =>
+    [4, 8, 12].every((d) => {
+      const rad = (headingDeg * Math.PI) / 180;
+      const p = { x: physics.world.x + Math.sin(rad) * d, y: physics.world.y + Math.cos(rad) * d };
+      return store.bodyBuildingDepth([p], 0.98) === 0;
+    });
+  if (clear(physics.headingDeg)) return;
+  const back = normalizeHeading(physics.headingDeg + 180);
+  if (clear(back)) physics.headingDeg = back;
+}
+
 // Boot: fetch the centre chunk and load the car in parallel, snap to a road,
 // then backfill neighbouring chunks in the background.
 void (async () => {
@@ -358,12 +384,50 @@ void (async () => {
   const carReady = carModel.load(carDefById(carId)).then(() => {
     if (paint) carModel.setPaint(paint);
   });
-  const areaReady = world.ensureArea(physics.world, 0); // centre cell first; neighbours backfill below
+  const areaReady = world.ensureArea(physics.world, 0); // centre cell first
   await Promise.allSettled([carReady, areaReady]);
-  snapNow(false);
-  camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, frame);
-  if (world.streamStatus().centreReady) finishLoading();
+  // Load the full ring and wait for the BUILDS before snapping. The
+  // body-clearance test in snapToRoad must see every building that will
+  // collide a second later: snapping against the first few cells let a wall
+  // from a later cell arrive and eject the car off the road (reproduced at
+  // the default Paris spawn). ensureArea only queues the work, so poll the
+  // stream status. Capped so a slow network still reaches the game.
   void world.ensureArea(physics.world, quality.chunkRadiusCells);
+  for (let attempt = 0; attempt < 80; attempt++) {
+    const info = world.streamInfo();
+    if (info.desired > 0 && info.ready + info.failed.length >= info.desired) break;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  if (booted) return; // a teleport beat the boot placement; never overwrite it
+  // The road index can still be empty here: ensureArea resolves when the cell
+  // is queued, while the worker build lands later. A snap before that returns
+  // null and leaves the car at the raw anchor, off-road and at rooftop DEM
+  // height. Wait for roads, then snap; retry until it takes.
+  let snapped = false;
+  for (let attempt = 0; attempt < 60 && !snapped; attempt++) {
+    if (store.allRoadSegments().length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      continue;
+    }
+    snapped = snapNow(false);
+    if (!snapped) await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  bootSnapped = snapped;
+  bootSnapGround = snapped ? { ...physics.world } : null;
+  if (snapped) {
+    const rad = (physics.headingDeg * Math.PI) / 180;
+    const fx = Math.sin(rad), fy = Math.cos(rad);
+    const body = [1, 0.5, 0, -0.5, -1].map((s) => ({ x: physics.world.x + fx * s * 2.35, y: physics.world.y + fy * s * 2.35 }));
+    bootClear = store.bodyBuildingDepth(body, 0.98) === 0;
+  }
+  physics.onRoad = store.isNearRoad(physics.world);
+  // A new player should not be born nose-first into a façade. If the way
+  // ahead is blocked and the way back is clear, face the other way.
+  // Teleports are unaffected (they align explicitly).
+  ensureSpawnHeading();
+  camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, frame);
+  booted = true;
+  if (world.streamStatus().centreReady) finishLoading();
 })();
 
 // ---------------------------------------------------------------- persistence + place name
@@ -431,7 +495,16 @@ async function travelTo(lng: number, lat: number, headingDeg?: number, label?: s
   world.rebase(frame);
   geoCenter = null;
   await world.ensureArea(physics.world, 1);
+  // rebase() cleared the store; wait for the new area's roads (and a 3x3
+  // core) before snapping, or snapToRoad returns null and the car stays at
+  // the raw anchor, off-road.
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const info = world.streamInfo();
+    if (store.allRoadSegments().length > 0 && info.ready >= Math.min(info.desired, 9)) break;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
   snapNow(true);
+  booted = true; // a travel supersedes the boot placement
   camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, frame);
   persist(true);
   void updatePlaceName(true);
@@ -851,7 +924,7 @@ function mainLoop(now: number) {
   accumulator += dt;
   let iter = 0;
   while (accumulator >= STEP && iter < 20) {
-    physics.step(STEP, input.state, store, demo, (w) => world.heightAtGame(w));
+    if (booted) physics.step(STEP, input.state, store, demo, (w) => world.heightAtGame(w));
     // WD-05 explainer (07 §4.4, handoff 35 §3): once per save profile, only
     // on a real road-lock revert, never on boot/settings/toggle or buildings.
     if (physics.roadLockBlockedThisStep && !roadLockExplained) {
@@ -868,22 +941,39 @@ function mainLoop(now: number) {
   // Sit the car on the road mesh that is actually drawn (the chunk mesh is
   // built from a smoothed worker DEM grid that can differ from the runtime
   // sampler by metres on banks and elevated decks). Off-road, fall back to the
-  // DEM height. Smoothed so tile seams do not pop.
+  // DEM height. Probed at 10 Hz; a step up is applied instantly and only
+  // settling down is smoothed, so the body never dips under the asphalt.
   roadProbeTimer += dt;
-  if (roadProbeTimer >= 0.25 || roadProbeY === null) {
+  if (roadProbeTimer >= 0.1 || roadProbeY === null) {
     const ys = world.mode === 'game' ? world.roadHeightsAt(carLocal.x, carLocal.z, carLocal.y + 60) : [];
-    // Use the topmost drawn road surface. The worker's smoothed DEM grid can
-    // sit metres below the runtime sampler (bank / deck cases), so the mesh is
-    // the only reliable visual reference. Known limit: a car parked under a
-    // bridge deck would visually ride the deck; the slice cities have no such
-    // fixture, and QA records it.
-    roadProbeY = ys.length ? ys[0] : null;
+    // Prefer the highest drawn surface within 3.5 m of the car, not simply
+    // the nearest: stacked ribbons at a junction can sit ~1 m apart, and the
+    // visible road is the top one. A bridge deck 4.5 m overhead stays out of
+    // the band, so a car under it keeps the road below. Outside the band fall
+    // back to the nearest surface (odd geometry).
+    let pick: number | null = null;
+    if (ys.length) {
+      const ref = carVisualY ?? world.heightAtGame(physics.world) ?? ys[0];
+      const band = ys.filter((y) => Math.abs(y - ref) <= 3.5);
+      pick = band.length
+        ? band.reduce((a, b) => Math.max(a, b), band[0])
+        : ys.reduce((a, b) => (Math.abs(b - ref) < Math.abs(a - ref) ? b : a), ys[0]);
+    }
+    roadProbeY = pick;
     roadProbeTimer = 0;
   }
   const roadY = roadProbeY;
-  const carElev = roadY === null ? world.heightAtGame(physics.world) : roadY + 0.03;
+  // No drawn road under the car (off-road, or the chunk is still building):
+  // use the street-level terrain sampler, NOT the raw DEM. The DEM is a DSM
+  // that includes rooftops; at the default Paris spawn the raw value is the
+  // Louvre roof, ~9 m above the street, and the car floated up into façades.
+  const carElev =
+    roadY === null
+      ? (world.terrainHeightAt(physics.world) ?? world.heightAtGame(physics.world))
+      : roadY + 0.03;
   if (carElev !== null) {
-    carVisualY = carVisualY === null ? carElev : carVisualY + (carElev - carVisualY) * (1 - Math.exp(-Math.max(dt, 0.001) * 10));
+    if (carVisualY === null || carElev >= carVisualY) carVisualY = carElev;
+    else carVisualY += (carElev - carVisualY) * (1 - Math.exp(-Math.max(dt, 0.001) * 14));
     carLocal.y = carVisualY;
   } else if (carVisualY !== null) {
     carLocal.y = carVisualY;
@@ -999,6 +1089,19 @@ if (DEBUG_SURFACE) (window as unknown as { __mapDrive: MapDriveDebug }).__mapDri
     carVisualY: carVisualY === null ? null : Math.round(carVisualY * 100) / 100,
     roadProbeY: roadProbeY === null ? null : Math.round(roadProbeY * 100) / 100,
     roadHitY: (() => { const p = carModel.group.position; const h = world.roadHeightAt(p.x, p.z, p.y + 60); return h === null ? null : Math.round(h * 100) / 100; })(),
+    roadLayers: (() => { const p = carModel.group.position; return world.roadHeightsAt(p.x, p.z, p.y + 60).length; })(),
+    roadSegs: store.allRoadSegments().length,
+    nearestRoadM: (() => { const n = store.nearestRoad(physics.world); return n ? Math.round(n.dist * 10) / 10 : null; })(),
+    bootSnapped,
+    bootSnapGround,
+    bootClear,
+    ejectCount: physics.ejectCount,
+    roadSpreadY: (() => {
+      const p = carModel.group.position;
+      const ys = world.roadHeightsAt(p.x, p.z, p.y + 60);
+      if (!ys.length) return null;
+      return Math.round((Math.max(...ys) - Math.min(...ys)) * 100) / 100;
+    })(),
     roadMeshes: world.lastRoadMeshCount,
     camY: Math.round(camController.camera.position.y * 100) / 100,
     nightFactor: Math.round(world.nightFactor * 100) / 100,
