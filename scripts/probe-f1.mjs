@@ -120,26 +120,74 @@ const buildings = [], roadSegs = [];
   }
 }
 log(`assembled mapped buildings=${buildings.length} roadSegments(with cell duplicates)=${roadSegs.length}`);
+
+// ---- P3 open-park area (Bois): lock-off exit must not be blocked by a
+// footprint. The old Foch garden exit is walled by a mapped 3.1 m pavilion
+// (runtime footprint id -100999165) 2.54 m from the car centre: the exact
+// rectangle stops at clearM 3.1, still inside the store's 10 m endpoint rule,
+// so no beyond-tolerance sample is possible there. Same assertion, open exit.
+log('=== Bois assembly (P3 open-park exit, 5x5 cells) ===');
+const boisFrame = new GeoFrame(BOIS_ENTRY.lng, BOIS_ENTRY.lat, 1);
+const boisBuildings = [], boisRoadSegs = [];
+{
+  const tj = await (await fetch('https://tiles.openfreemap.org/planet', { headers: { 'User-Agent': 'MapDrive-F1-probe/1.0' }, signal: AbortSignal.timeout(30000) })).json();
+  const template = tj.tiles[0];
+  const cache = new Map();
+  const getTile = async (z, tx, ty) => {
+    const k = `${z}/${tx}/${ty}`;
+    if (cache.has(k)) return cache.get(k);
+    const url = template.replace('{z}', String(z)).replace('{x}', String(tx)).replace('{y}', String(ty));
+    const raw = { z, tx, ty, bytes: new Uint8Array(await (await fetch(url, { headers: { 'User-Agent': 'MapDrive-F1-probe/1.0' }, signal: AbortSignal.timeout(30000) })).arrayBuffer()) };
+    cache.set(k, raw); return raw;
+  };
+  for (let cx = -2; cx <= 2; cx++) {
+    for (let cy = -2; cy <= 2; cy++) {
+      const range = cellTileRange(boisFrame, cx, cy);
+      const raws = [];
+      for (let tx = range.tx0; tx <= range.tx1; tx++)
+        for (let ty = range.ty0; ty <= range.ty1; ty++)
+          raws.push(await getTile(range.z, tx, ty));
+      const cell = assembleCell(boisFrame, cx, cy, raws);
+      boisBuildings.push(...cell.buildings);
+      for (const r of cell.roads) {
+        const pts = r.sampledPts && r.sampledPts.length >= 2 ? r.sampledPts : r.pts;
+        const tol = r.widthM / 2 + 1.2;
+        for (let i = 0; i < pts.length - 1; i++)
+          boisRoadSegs.push({ ax: pts[i].x, ay: pts[i].y, bx: pts[i + 1].x, by: pts[i + 1].y, tol });
+      }
+    }
+  }
+}
+const boisTol = makeTolerance(boisRoadSegs);
+log(`assembled Bois buildings=${boisBuildings.length} roadSegments(with cell duplicates)=${boisRoadSegs.length}`);
+
 // Replica of OsmStore.isNearRoad (osm.ts:298-312) on assembled segments.
-function storeNear(groundPt) {
-  for (const s of roadSegs) {
-    const mx = (s.ax + s.bx) / 2 - groundPt.x, my = (s.ay + s.by) / 2 - groundPt.y;
-    if (mx * mx + my * my > 400 * 400) continue;
-    if (distPtSeg(groundPt.x, groundPt.y, s.ax, s.ay, s.bx, s.by) <= s.tol
-      || Math.hypot(groundPt.x - s.ax, groundPt.y - s.ay) <= 10
-      || Math.hypot(groundPt.x - s.bx, groundPt.y - s.by) <= 10) return true;
-  }
-  return false;
+// Each test area gets its own tolerance replica because ground coordinates are
+// anchor-local to that area's GeoFrame.
+function makeTolerance(segs) {
+  return {
+    near(groundPt) {
+      for (const s of segs) {
+        const mx = (s.ax + s.bx) / 2 - groundPt.x, my = (s.ay + s.by) / 2 - groundPt.y;
+        if (mx * mx + my * my > 400 * 400) continue;
+        if (distPtSeg(groundPt.x, groundPt.y, s.ax, s.ay, s.bx, s.by) <= s.tol
+          || Math.hypot(groundPt.x - s.ax, groundPt.y - s.ay) <= 10
+          || Math.hypot(groundPt.x - s.bx, groundPt.y - s.by) <= 10) return true;
+      }
+      return false;
+    },
+    clearance(groundPt) {
+      let best = Infinity;
+      for (const s of segs) {
+        const mx = (s.ax + s.bx) / 2 - groundPt.x, my = (s.ay + s.by) / 2 - groundPt.y;
+        if (mx * mx + my * my > 400 * 400) continue;
+        best = Math.min(best, distPtSeg(groundPt.x, groundPt.y, s.ax, s.ay, s.bx, s.by) - s.tol);
+      }
+      return best;
+    },
+  };
 }
-function clearanceOf(groundPt) {
-  let best = Infinity;
-  for (const s of roadSegs) {
-    const mx = (s.ax + s.bx) / 2 - groundPt.x, my = (s.ay + s.by) / 2 - groundPt.y;
-    if (mx * mx + my * my > 400 * 400) continue;
-    best = Math.min(best, distPtSeg(groundPt.x, groundPt.y, s.ax, s.ay, s.bx, s.by) - s.tol);
-  }
-  return best;
-}
+const fochTol = makeTolerance(roadSegs);
 function insideAnyBuilding(groundPt, list = buildings) {
   for (const b of list) {
     if (groundPt.x < b.minX || groundPt.x > b.maxX || groundPt.y < b.minY || groundPt.y > b.maxY) continue;
@@ -232,14 +280,29 @@ const pTarget = pCands.find((x) => x.near.d >= 16 && x.near.d <= 45 && x.face >=
 log(pTarget ? `PTARGET derived=${Math.floor(pTarget.b.id / 10)} centroidToRoad=${pTarget.near.d.toFixed(1)}m face=${pTarget.face.toFixed(1)}m` : 'PTARGET none in centroidToRoad[16,45] face[5,30]');
 
 // ---- browser ----
+// Acceptance harness (QA handoff 45 section 9): headed Edge on the hardware
+// GPU. The old --use-angle=swiftshader headless path ran at ~1 fps and stalled
+// the pursuit controller before P3 could produce a beyond-tolerance sample.
+// F1_HARNESS=swiftshader keeps the old path only for slow-motion diagnosis.
 const edge = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
+const HARNESS = process.env.F1_HARNESS ?? 'gpu';
+const launchArgs = ['--no-first-run', '--disable-extensions'];
+if (HARNESS === 'swiftshader') launchArgs.push('--use-angle=swiftshader', '--enable-unsafe-swiftshader');
+else launchArgs.push('--window-position=0,0', '--window-size=1000,700');
 const browser = await chromium.launch({
-  executablePath: edge, headless: true,
-  args: ['--no-first-run', '--disable-extensions', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
+  executablePath: edge, headless: HARNESS === 'swiftshader', args: launchArgs,
 });
-const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+const ctx = await browser.newContext({ viewport: { width: HARNESS === 'swiftshader' ? 1280 : 960, height: HARNESS === 'swiftshader' ? 800 : 540 } });
 const page = await ctx.newPage();
 page.on('pageerror', (e) => log(`PAGEERROR ${e.message}`));
+log(`HARNESS ${HARNESS} mode=${HARNESS === 'swiftshader' ? 'headless' : 'headed'} viewport=${HARNESS === 'swiftshader' ? '1280x800' : '960x540'}`);
+const gpu = await page.evaluate(() => {
+  const c = document.createElement('canvas');
+  const gl = c.getContext('webgl2');
+  const ext = gl?.getExtension('WEBGL_debug_renderer_info');
+  return { webgl2: Boolean(gl), renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl?.getParameter(gl.RENDERER) ?? null };
+});
+log(`GPUINFO webgl2=${gpu.webgl2} renderer=${gpu.renderer}`);
 async function shot(file) {
   try { await page.screenshot({ path: file, timeout: 90000 }); log(`SHOT ${file}`); }
   catch (e) { log(`WARN screenshot failed ${file}: ${String(e.message ?? e)}`); }
@@ -282,12 +345,52 @@ async function drive(cfg) {
   const ctx2 = { hudOffSeen: false };
   let stopReason = 'timeout';
   const t0 = Date.now();
-  await page.keyboard.down('w');
+  // Control at 10 Hz, evidence samples at the historical 1 Hz cadence. The 1 Hz
+  // control loop overshot the 32 km/h cap (39 km/h on the 1 fps SwiftShader
+  // harness) and could not steer around a wall; both were harness artefacts.
+  const CONTROL_MS = 100;
+  const SAMPLE_MS = 1000;
+  const sampleMs = cfg.sampleMs ?? SAMPLE_MS;
+  let lastSample = 0;
+  let keyW = false, keyA = false, keyD = false;
+  const setKey = async (key, want, held) => {
+    if (want === held) return held;
+    await (want ? page.keyboard.down(key) : page.keyboard.up(key));
+    return want;
+  };
+  keyW = await setKey('w', true, keyW);
   while (Date.now() - t0 < cfg.maxWallMs) {
-    await page.waitForTimeout(1000);
+    await page.waitForTimeout(CONTROL_MS);
     const st = await page.evaluate(() => window.__mapDrive.state()).catch(() => null);
     if (!st) break;
     const ll = { lat: st.lngLat.lat, lng: st.lngLat.lng };
+
+    // Steering: 10 Hz so a 30 km/h car gets a correction every ~0.8 m.
+    const steerMode = typeof cfg.steer === 'function' ? cfg.steer(samples, st) : cfg.steer;
+    let wantA = false, wantD = false;
+    if (steerMode === 'pursuit') {
+      const tgt = cfg.targetFor ? cfg.targetFor(samples, st) : cfg.targetLL;
+      const err = angErr(bearingDeg(ll, tgt), st.headingDeg);
+      if (err > 4) wantD = true;
+      else if (err < -4) wantA = true;
+    } else if (steerMode === 'right') {
+      wantD = true;
+    }
+    keyA = await setKey('a', wantA, keyA);
+    keyD = await setKey('d', wantD, keyD);
+
+    // Throttle: hold a band 2-3 km/h under the cap so discrete control cannot
+    // overshoot the stated <=32 km/h criterion.
+    if (cfg.speedCapKmh !== null && cfg.speedCapKmh !== undefined) {
+      // Release 6 km/h below the cap: a state round-trip plus one 100 ms tick
+      // adds ~4 km/h before the next control decision (34 km/h seen at -2).
+      keyW = await setKey('w', st.kmh < cfg.speedCapKmh - 6, keyW);
+    } else {
+      keyW = await setKey('w', true, keyW);
+    }
+
+    if (Date.now() - lastSample < sampleMs) continue;
+    lastSample = Date.now();
     const pr = projOnto(ll, cfg.boot, EAST_TARGET);
     const ground = cfg.frameFor ? cfg.frameFor.groundFromLngLat(ll.lng, ll.lat) : null;
     const sample = {
@@ -296,9 +399,10 @@ async function drive(cfg) {
       lat: ll.lat, lng: ll.lng, heading: Math.round(st.headingDeg * 10) / 10,
       kmh: st.kmh, onRoad: st.onRoad, roadLock: st.roadLock,
       lateralEastLine: Math.round(pr.lateral * 10) / 10, alongEastLine: Math.round(pr.along),
-      storeNear: ground ? storeNear(ground) : null,
-      clearM: ground && cfg.frameFor === frame ? Math.round(clearanceOf(ground) * 10) / 10 : null,
+      storeNear: ground && cfg.tolerance ? cfg.tolerance.near(ground) : null,
+      clearM: ground && cfg.tolerance ? Math.round(cfg.tolerance.clearance(ground) * 10) / 10 : null,
       insideBuilding: cfg.checkFootprints && ground ? (insideAnyBuilding(ground, cfg.buildingsList ?? buildings) ? true : false) : null,
+      fps: st.fps,
     };
     samples.push(sample);
     log(`SAMPLE ${cfg.name} ${JSON.stringify(sample)}`);
@@ -306,41 +410,31 @@ async function drive(cfg) {
       const hud = await page.$eval('#surfaceValue', (el) => el.textContent ?? '').catch(() => '');
       if (/off-road/.test(hud)) ctx2.hudOffSeen = true;
     }
-    const steerMode = typeof cfg.steer === 'function' ? cfg.steer(samples, st) : cfg.steer;
-    if (steerMode === 'pursuit') {
-      const tgt = cfg.targetFor ? cfg.targetFor(samples, st) : cfg.targetLL;
-      const err = angErr(bearingDeg(ll, tgt), st.headingDeg);
-      await page.keyboard.up('a'); await page.keyboard.up('d');
-      if (err > 5) await page.keyboard.down('d');
-      else if (err < -5) await page.keyboard.down('a');
-    } else if (steerMode === 'right') {
-      await page.keyboard.up('a');
-      await page.keyboard.down('d');
-    }
-    if (cfg.speedCapKmh !== null && cfg.speedCapKmh !== undefined) {
-      if (st.kmh >= cfg.speedCapKmh) await page.keyboard.up('w');
-      else await page.keyboard.down('w');
-    }
     const reason = cfg.stopWhen(samples, st, ctx2);
     if (reason) { stopReason = reason; log(`STOP ${cfg.name} ${reason}`); break; }
   }
   await releaseAll();
   const endSt = await page.evaluate(() => window.__mapDrive.state()).catch(() => null);
   if (endSt) log(`STATE ${cfg.name}-end ${JSON.stringify(endSt)}`);
-  log(`RESULT ${cfg.name} samples=${samples.length} stop=${stopReason} odomDelta=${samples.length ? samples[samples.length - 1].odomD : 0}m maxKmh=${Math.max(0, ...samples.map((s) => s.kmh))} falseCount=${samples.filter((s) => !s.onRoad).length} hudOffSeen=${ctx2.hudOffSeen}`);
-  return { samples, st0, endSt, stopReason, hudOffSeen: ctx2.hudOffSeen };
+  const fpsList = samples.map((s) => s.fps).sort((a, b) => a - b);
+  const fpsMed = fpsList.length ? fpsList[Math.floor(fpsList.length / 2)] : null;
+  log(`RESULT ${cfg.name} samples=${samples.length} stop=${stopReason} odomDelta=${samples.length ? samples[samples.length - 1].odomD : 0}m maxKmh=${Math.max(0, ...samples.map((s) => s.kmh))} falseCount=${samples.filter((s) => !s.onRoad).length} hudOffSeen=${ctx2.hudOffSeen} fpsMin=${fpsList[0] ?? null} fpsMedian=${fpsMed} fpsMax=${fpsList[fpsList.length - 1] ?? null}`);
+  return { samples, st0, endSt, stopReason, hudOffSeen: ctx2.hudOffSeen, fpsMedian: fpsMed };
 }
 
 // ---- P1: on-road <=32 km/h ----
 {
   const r = await drive({
     name: 'onroad', boot: BOOT, heading: 80.5, targetLL: EAST_TARGET, roadLock: null,
-    steer: 'pursuit', speedCapKmh: 32, maxWallMs: 420000, frameFor: frame, checkFootprints: true,
-    stopWhen: (s) => (s[s.length - 1].odomD >= 150 ? '150m driven' : null),
+    steer: 'pursuit', speedCapKmh: 32, maxWallMs: 420000, frameFor: frame, tolerance: fochTol, checkFootprints: true,
+    // 150 m gave only ~17 samples at hardware speed; 300 m keeps the historical
+    // 1 Hz evidence cadence and still clears the >=30-sample assertion.
+    stopWhen: (s) => (s[s.length - 1].odomD >= 300 ? '300m driven' : null),
   });
   const falseCount = r.samples.filter((s) => !s.onRoad).length;
-  check('P1 on-road <=32km/h: >=30 samples, zero onRoad=false', r.samples.length >= 30 && falseCount === 0,
-    `samples=${r.samples.length} false=${falseCount} maxKmh=${Math.max(...r.samples.map((s) => s.kmh))}`);
+  const maxKmh = Math.max(0, ...r.samples.map((s) => s.kmh));
+  check('P1 on-road <=32km/h: >=30 samples, zero onRoad=false, maxKmh<=32', r.samples.length >= 30 && falseCount === 0 && maxKmh <= 32,
+    `samples=${r.samples.length} false=${falseCount} maxKmh=${maxKmh} fpsMedian=${r.fpsMedian}`);
   await shot(path.join(shotsDir, 'f1-onroad.png'));
 }
 
@@ -348,7 +442,7 @@ async function drive(cfg) {
 {
   const r = await drive({
     name: 'lockon', boot: BOOT, heading: 80.5, targetLL: SOUTH_TARGET, roadLock: true,
-    steer: 'pursuit', speedCapKmh: 32, maxWallMs: 300000, frameFor: frame, checkFootprints: true,
+    steer: 'pursuit', speedCapKmh: 32, maxWallMs: 300000, frameFor: frame, tolerance: fochTol, checkFootprints: true,
     stopWhen: (s) => (s.length >= 90 ? '90 polls' : (s[s.length - 1].odomD >= 120 ? '120m travelled' : null)),
   });
   const falseFlag = r.samples.filter((s) => !s.onRoad).length;
@@ -367,11 +461,19 @@ async function drive(cfg) {
   await shot(path.join(shotsDir, 'f1-lockon.png'));
 }
 
-// ---- P3: roadlock OFF, same pursuit ----
+// ---- P3: roadlock OFF, open-park exit ----
+// The assertion is unchanged. The old Foch garden route is blocked by mapped
+// footprint id -100999165 (3.1 m pavilion, 2.54 m from the car centre): with
+// the exact rectangle the car stops at clearM 3.1, still inside the store's
+// 10 m endpoint rule, so it can never produce a beyond-tolerance sample. That
+// is correct product collision behaviour, not a road-lock failure. The Bois
+// entry/P5 corridor is open ground (no footprint on the first 200 m, verified
+// in the assembly and in-run), so lock-off can actually leave the road.
 {
   const r = await drive({
-    name: 'lockoff', boot: BOOT, heading: 80.5, targetLL: SOUTH_TARGET, roadLock: false,
-    steer: 'pursuit', speedCapKmh: 32, maxWallMs: 420000, frameFor: frame, checkFootprints: true,
+    name: 'lockoff', boot: BOIS_ENTRY, heading: 57, targetLL: BOIS_END, roadLock: false,
+    steer: 'pursuit', speedCapKmh: 32, maxWallMs: 300000, frameFor: boisFrame, tolerance: boisTol,
+    checkFootprints: true, buildingsList: boisBuildings,
     stopWhen: (s) => (s.filter((x) => !x.onRoad).length >= 15 ? '15 false samples' : (s[s.length - 1].odomD >= 150 ? '150m travelled' : null)),
   });
   const beyondIdx = r.samples.findIndex((s) => s.storeNear === false);
@@ -427,7 +529,15 @@ if (pTarget) {
 {
   const WAYPOINT = { lat: 48.82497, lng: 2.42707 }; // ~80m along patch bearing from patch start
   const r = await drive({
-    name: 'capbois', boot: BOIS_ENTRY, heading: 57, targetLL: BOIS_END, roadLock: false,
+    // Heading 100 runs along the entry road for ~150 m (offline runway test);
+    // heading 57 left the road after 16 m, before any 1 Hz/4 Hz sample could
+    // record 55 km/h on-road. The entry speed threshold is unchanged.
+    name: 'capbois', boot: BOIS_ENTRY, heading: 100, targetLL: BOIS_END, roadLock: false,
+    // 4 Hz evidence: at 1 Hz the car crossed 55 km/h on-road between the 54 and
+    // 80 km/h samples and left the road unrecorded. This is a cadence fix, not
+    // a lower entry threshold: the assertion still needs an on-road >=55 km/h
+    // sample before the first off-road one.
+    sampleMs: 250,
     steer: (s) => (s.some((x) => x.kmh >= 55) ? 'pursuit' : 'none'),
     targetFor: (s) => {
       const last = s[s.length - 1];
