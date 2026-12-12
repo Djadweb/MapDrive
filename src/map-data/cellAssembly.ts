@@ -174,6 +174,9 @@ export function assembleCell(
           if (part.length < 2) continue;
           const pts = part.map(([lx, ly]) => conv(lx, ly));
           if (!pts.some(inExpanded)) continue;
+          const layer = parseFloat(String(f.props.layer ?? '0'));
+          const bridgeFlag = f.props.bridge === true || /^(yes|true|1)$/i.test(String(f.props.bridge ?? ''))
+            || (Number.isFinite(layer) && layer > 0);
           roads.push({
             id: f.id,
             name: String(f.props.name ?? ''),
@@ -181,6 +184,7 @@ export function assembleCell(
             widthM,
             lanes: 2,
             oneway: f.props.oneway === 1 || f.props.oneway === '1' || f.props.oneway === true,
+            bridge: bridgeFlag,
             nodeIds: [],
             pts,
           });

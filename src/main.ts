@@ -211,6 +211,19 @@ carModel.group.rotation.order = 'YXZ';
 let carVisualY: number | null = null;
 let roadProbeTimer = 0;
 let roadProbeY: number | null = null;
+/** True after a boot snap or travelTo: the next road probe must seed the
+ *  visual height from the drawn road at the snapped point (topmost), not from
+ *  the stale DEM/ground carVisualY. Otherwise a deck 18 m above that reference
+ *  falls outside the 3.5 m band and the car seats on the lower road (QA
+ *  handoff 43 section 9). Cleared once a road height is found. */
+let roadBandSnapInit = true;
+/** Wall-clock mark of the last boot/travel snap; the seed waits for the
+ *  snapped road's mesh (or for the stream to finish) before falling back. */
+let roadBandSnapAt = 0;
+/** Road id/bridge flag from the last boot/travel snap; a non-bridge snap
+ *  seeds from the topmost non-bridge surface so a deck overhead is ignored. */
+let snappedRoadId = -1;
+let snappedRoadIsBridge = false;
 {
   const hourParam = parseFloat(params.get('hour') ?? '');
   if (Number.isFinite(hourParam)) world.localHourOverride = ((hourParam % 24) + 24) % 24;
@@ -347,6 +360,8 @@ function snapNow(alignHeading: boolean) {
   const s = store.snapToRoad(lng, lat, physics.headingDeg);
   if (!s) return false;
   physics.world = { ...s.ground };
+  snappedRoadId = s.roadId;
+  snappedRoadIsBridge = s.bridge;
   if (alignHeading || !params.get('heading')) physics.headingDeg = s.headingDeg;
   return true;
 }
@@ -369,8 +384,9 @@ function ensureSpawnHeading() {
   const clear = (headingDeg: number) =>
     [4, 8, 12].every((d) => {
       const rad = (headingDeg * Math.PI) / 180;
-      const p = { x: physics.world.x + Math.sin(rad) * d, y: physics.world.y + Math.cos(rad) * d };
-      return store.bodyBuildingDepth([p], 0.98) === 0;
+      const fx = Math.sin(rad), fy = Math.cos(rad);
+      const p = { x: physics.world.x + fx * d, y: physics.world.y + fy * d };
+      return store.bodyBuildingRectDepth(p, fx, fy, 2.35, 0.98) === 0;
     });
   if (clear(physics.headingDeg)) return;
   const back = normalizeHeading(physics.headingDeg + 180);
@@ -417,8 +433,9 @@ void (async () => {
   if (snapped) {
     const rad = (physics.headingDeg * Math.PI) / 180;
     const fx = Math.sin(rad), fy = Math.cos(rad);
-    const body = [1, 0.5, 0, -0.5, -1].map((s) => ({ x: physics.world.x + fx * s * 2.35, y: physics.world.y + fy * s * 2.35 }));
-    bootClear = store.bodyBuildingDepth(body, 0.98) === 0;
+    bootClear = store.bodyBuildingRectDepth(physics.world, fx, fy, 2.35, 0.98) === 0;
+    roadBandSnapInit = true;
+    roadBandSnapAt = performance.now();
   }
   physics.onRoad = store.isNearRoad(physics.world);
   // A new player should not be born nose-first into a façade. If the way
@@ -504,6 +521,8 @@ async function travelTo(lng: number, lat: number, headingDeg?: number, label?: s
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
   snapNow(true);
+  roadBandSnapInit = true; // seed the band from the road at the new point
+  roadBandSnapAt = performance.now();
   booted = true; // a travel supersedes the boot placement
   camController.snapTo(world.localPos(physics.world), physics.headingDeg, physics.speedMs, store, frame);
   persist(true);
@@ -953,11 +972,42 @@ function mainLoop(now: number) {
     // back to the nearest surface (odd geometry).
     let pick: number | null = null;
     if (ys.length) {
-      const ref = carVisualY ?? world.heightAtGame(physics.world) ?? ys[0];
-      const band = ys.filter((y) => Math.abs(y - ref) <= 3.5);
-      pick = band.length
-        ? band.reduce((a, b) => Math.max(a, b), band[0])
-        : ys.reduce((a, b) => (Math.abs(b - ref) < Math.abs(a - ref) ? b : a), ys[0]);
+      if (roadBandSnapInit) {
+        // A boot snap or travelTo lands on a road, but carVisualY can still
+        // hold the DEM/ground height from before the snap. Seed from the road
+        // the snap selected (road-id-tagged mesh) and seat there immediately:
+        // a deck 18 m above the old reference would otherwise fall outside the
+        // 3.5 m band and the car would sit on the lower road (QA handoff 43
+        // section 9). Filtering by road id keeps a snap onto a lower road under
+        // a bridge on that lower road. Wait briefly for that road's chunk to
+        // build instead of seeding from a lower road that happens to be ready.
+        const info = world.streamInfo();
+        const allReady = info.desired > 0 && info.ready + info.failed.length >= info.desired;
+        if (allReady || performance.now() - roadBandSnapAt > 20000) {
+          const dem = world.heightAtGame(physics.world);
+          const top = ys.reduce((a, b) => Math.max(a, b), ys[0]);
+          // A surface more than 10 m above the terrain is a deck: seat on it.
+          // Otherwise seat on the surface nearest the terrain, so a snap onto
+          // a lower road under a bridge keeps that road instead of the deck
+          // overhead (QA handoff 43 section 9).
+          const deckHigh = snappedRoadIsBridge || (dem !== null && top - dem > 10);
+          pick = deckHigh || dem === null
+            ? top
+            : ys.reduce((a, b) => (Math.abs(b - dem) < Math.abs(a - dem) ? b : a), ys[0]);
+          carVisualY = pick + 0.03;
+          roadBandSnapInit = false;
+        }
+      } else {
+        const ref = carVisualY ?? world.heightAtGame(physics.world) ?? ys[0];
+        // Asymmetric band: stacked junction ribbons sit ~1.2 m apart and the
+        // visible one is the top, so allow +1.5 m upward. Downward 3.5 m keeps
+        // settling smooth. A bridge deck 3-4 m overhead must stay out, or the
+        // car pops onto it while driving under (QA handoff 43 section 9).
+        const band = ys.filter((y) => y - ref <= 1.5 && ref - y <= 3.5);
+        pick = band.length
+          ? band.reduce((a, b) => Math.max(a, b), band[0])
+          : ys.reduce((a, b) => (Math.abs(b - ref) < Math.abs(a - ref) ? b : a), ys[0]);
+      }
     }
     roadProbeY = pick;
     roadProbeTimer = 0;
@@ -1095,6 +1145,8 @@ if (DEBUG_SURFACE) (window as unknown as { __mapDrive: MapDriveDebug }).__mapDri
     bootSnapped,
     bootSnapGround,
     bootClear,
+    snappedRoadId,
+    snappedRoadIsBridge,
     ejectCount: physics.ejectCount,
     roadSpreadY: (() => {
       const p = carModel.group.position;

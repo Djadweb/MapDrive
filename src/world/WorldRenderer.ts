@@ -354,6 +354,52 @@ export class WorldRenderer {
     return rc.intersectObjects(targets, false).map((h) => h.point.y);
   }
 
+  /** Drawn heights of the road with `roadId` under a point. Used after a
+   *  snap/travel to seed the band from the road that was actually selected:
+   *  a bridge deck directly above the snapped lower road is ignored, while a
+   *  snap onto the deck itself returns the deck height. */
+  roadHeightsForRoadAt(x: number, z: number, fromY: number, roadId: number): number[] {
+    const targets: THREE.Object3D[] = [];
+    for (const g of this.chunkGroups.values()) {
+      g.traverse((o) => {
+        if ((o as THREE.Mesh).isMesh && o.userData.bucket === 'road') targets.push(o);
+      });
+    }
+    if (!targets.length) return [];
+    const rc = new THREE.Raycaster(new THREE.Vector3(x, fromY, z), new THREE.Vector3(0, -1, 0));
+    const out: number[] = [];
+    for (const h of rc.intersectObjects(targets, false)) {
+      const rids = (h.object as THREE.Mesh).userData.roadIds as ArrayLike<number> | undefined;
+      const f = h.face;
+      if (!rids || !f) continue;
+      if (rids[f.a] === roadId || rids[f.b] === roadId || rids[f.c] === roadId) out.push(h.point.y);
+    }
+    return out;
+  }
+
+  /** Drawn heights of non-bridge (at/below grade) roads under a point. If a
+   *  bridge deck is directly overhead, this returns the lower road the snap
+   *  selected, not the deck; a snap onto the deck itself uses the unfiltered
+   *  list instead. */
+  roadHeightsNonBridgeAt(x: number, z: number, fromY: number): number[] {
+    const targets: THREE.Object3D[] = [];
+    for (const g of this.chunkGroups.values()) {
+      g.traverse((o) => {
+        if ((o as THREE.Mesh).isMesh && o.userData.bucket === 'road') targets.push(o);
+      });
+    }
+    if (!targets.length) return [];
+    const rc = new THREE.Raycaster(new THREE.Vector3(x, fromY, z), new THREE.Vector3(0, -1, 0));
+    const out: number[] = [];
+    for (const h of rc.intersectObjects(targets, false)) {
+      const rids = (h.object as THREE.Mesh).userData.roadIds as ArrayLike<number> | undefined;
+      const f = h.face;
+      if (!rids || !f) continue;
+      if (rids[f.a] > 0 || rids[f.b] > 0 || rids[f.c] > 0) out.push(h.point.y);
+    }
+    return out;
+  }
+
   /** Highest drawn road surface under a point (debug and simple callers). */
   roadHeightAt(x: number, z: number, fromY: number): number | null {
     const ys = this.roadHeightsAt(x, z, fromY);

@@ -15,6 +15,8 @@ export interface RoadData {
   widthM: number;
   lanes: number;
   oneway: boolean;
+  /** OSM bridge or positive layer: this ribbon is above grade. */
+  bridge?: boolean;
   nodeIds: number[];
   /** Ground metres (anchor-local true metres) */
   pts: GroundPoint[];
@@ -71,6 +73,8 @@ export interface RoadSeg {
   /** From the parent road (traffic/one-way logic). */
   oneway: boolean;
   roadId: number;
+  /** Parent road is a bridge/positive layer (above grade). */
+  bridge: boolean;
 }
 
 /** A named place (city/suburb/…) or POI point extracted from the vector tiles. */
@@ -129,6 +133,73 @@ function pointInRing(x: number, y: number, ring: GroundPoint[]): boolean {
     if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
   }
   return inside;
+}
+
+/** True when segments a-b and c-d intersect (including collinear contact). */
+function segmentsIntersect(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, dx: number, dy: number): boolean {
+  const orient = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    Math.sign((qx - px) * (ry - py) - (qy - py) * (rx - px));
+  const o1 = orient(ax, ay, bx, by, cx, cy);
+  const o2 = orient(ax, ay, bx, by, dx, dy);
+  const o3 = orient(cx, cy, dx, dy, ax, ay);
+  const o4 = orient(cx, cy, dx, dy, bx, by);
+  if (o1 !== o2 && o3 !== o4) return true;
+  const onSeg = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    Math.min(px, qx) - 1e-9 <= rx && rx <= Math.max(px, qx) + 1e-9 &&
+    Math.min(py, qy) - 1e-9 <= ry && ry <= Math.max(py, qy) + 1e-9;
+  if (o1 === 0 && onSeg(ax, ay, bx, by, cx, cy)) return true;
+  if (o2 === 0 && onSeg(ax, ay, bx, by, dx, dy)) return true;
+  if (o3 === 0 && onSeg(cx, cy, dx, dy, ax, ay)) return true;
+  if (o4 === 0 && onSeg(cx, cy, dx, dy, bx, by)) return true;
+  return false;
+}
+
+/** Exact overlap of an oriented rectangle vs a simple polygon. Returns 0 when
+ *  disjoint; otherwise the smaller projection overlap on the rectangle's two
+ *  axes (a positive depth used for blocking and spawn-escape monotonicity). */
+function rectPolygonDepth(at: GroundPoint, fx: number, fy: number, halfLen: number, halfWidth: number, poly: GroundPoint[]): number {
+  const rx = -fy, ry = fx; // right-hand axis; symmetric half width
+  const corners: GroundPoint[] = [
+    { x: at.x + fx * halfLen + rx * halfWidth, y: at.y + fy * halfLen + ry * halfWidth },
+    { x: at.x + fx * halfLen - rx * halfWidth, y: at.y + fy * halfLen - ry * halfWidth },
+    { x: at.x - fx * halfLen - rx * halfWidth, y: at.y - fy * halfLen - ry * halfWidth },
+    { x: at.x - fx * halfLen + rx * halfWidth, y: at.y - fy * halfLen + ry * halfWidth },
+  ];
+  let overlap = false;
+  for (const c of corners) {
+    if (pointInRing(c.x, c.y, poly)) { overlap = true; break; }
+  }
+  if (!overlap) {
+    for (const p of poly) {
+      const u = (p.x - at.x) * fx + (p.y - at.y) * fy;
+      const v = (p.x - at.x) * rx + (p.y - at.y) * ry;
+      if (Math.abs(u) <= halfLen && Math.abs(v) <= halfWidth) { overlap = true; break; }
+    }
+  }
+  if (!overlap) {
+    for (let i = 0; i < 4 && !overlap; i++) {
+      const a = corners[i], b = corners[(i + 1) % 4];
+      for (let j = 0, k = poly.length - 1; j < poly.length; k = j++) {
+        if (segmentsIntersect(a.x, a.y, b.x, b.y, poly[k].x, poly[k].y, poly[j].x, poly[j].y)) {
+          overlap = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!overlap) return 0;
+  let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+  for (const p of poly) {
+    const u = (p.x - at.x) * fx + (p.y - at.y) * fy;
+    const v = (p.x - at.x) * rx + (p.y - at.y) * ry;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+  const overlapU = Math.min(halfLen, maxU) - Math.max(-halfLen, minU);
+  const overlapV = Math.min(halfWidth, maxV) - Math.max(-halfWidth, minV);
+  return Math.min(overlapU, overlapV);
 }
 
 // ---------------------------------------------------------------- store
@@ -210,6 +281,7 @@ export class OsmStore {
           roadClass: r.roadClass,
           oneway: r.oneway,
           roadId: r.id,
+          bridge: r.bridge === true,
         });
       }
     }
@@ -380,6 +452,43 @@ export class OsmStore {
     return worst;
   }
 
+  /** Penetration depth (m) of the oriented car rectangle against building
+   *  footprints: centre `at`, forward unit (fx, fy), half length/width.
+   *  Zero when the rectangle is disjoint from every footprint; otherwise a
+   *  positive overlap depth (min projection overlap on the rectangle axes).
+   *  Exact for simple polygons (corner-in-poly, vertex-in-rect and edge
+   *  crossings), so the whole 4.7 x 1.96 m body is kept out, not just the
+   *  five centreline samples of the old capsule (QA handoff 43 findings 1-2). */
+  bodyBuildingRectDepth(at: GroundPoint, fx: number, fy: number, halfLen: number, halfWidth: number): number {
+    this.ensureIndex();
+    const reach = Math.hypot(halfLen, halfWidth);
+    let worst = 0;
+    for (const b of this.buildingList) {
+      if (at.x < b.minX - reach || at.x > b.maxX + reach || at.y < b.minY - reach || at.y > b.maxY + reach) continue;
+      const depth = rectPolygonDepth(at, fx, fy, halfLen, halfWidth, b.polygon);
+      if (depth > worst) worst = depth;
+    }
+    return worst;
+  }
+
+  /** Nearest clear centre for an oriented body that overlaps a footprint:
+   *  radial search in 15 degree steps, nearest radius first. Used only by the
+   *  spawn-inside rescue, where the car may start with its centre outside a
+   *  polygon but a bumper/corner inside (the old point exit cannot see that). */
+  bodyRectExit(at: GroundPoint, fx: number, fy: number, halfLen: number, halfWidth: number): GroundPoint | null {
+    this.ensureIndex();
+    if (this.bodyBuildingRectDepth(at, fx, fy, halfLen, halfWidth) === 0) return { ...at };
+    const reach = Math.hypot(halfLen, halfWidth);
+    for (let r = 0.2; r <= reach + 2; r += 0.1) {
+      for (let a = 0; a < 360; a += 15) {
+        const rad = (a * Math.PI) / 180;
+        const cand = { x: at.x + Math.cos(rad) * r, y: at.y + Math.sin(rad) * r };
+        if (this.bodyBuildingRectDepth(cand, fx, fy, halfLen, halfWidth) === 0) return cand;
+      }
+    }
+    return null;
+  }
+
   /** Nearest point outside every footprint for a point inside one (closest
    *  point on a containing polygon's edges, nudged 0.6 m outward), or null
    *  when `w` is not inside any building. Used by the physics spawn-inside
@@ -436,11 +545,13 @@ export class OsmStore {
     let bestPoint: GroundPoint | null = null;
     let bestHeading = 0;
     let bestDist = Infinity;
+    let bestRoadId = -1;
+    let bestBridge = false;
     // Candidates kept for the clearance pass: score, projection and heading.
     // The first clear one wins, so a point whose road runs too close to a wall
     // (the whole 1.96 m car body would overlap) is skipped instead of spawning
     // the car half-inside a façade.
-    const cands: { score: number; d: number; point: GroundPoint; heading: number }[] = [];
+    const cands: { score: number; d: number; point: GroundPoint; heading: number; roadId: number; bridge: boolean }[] = [];
     for (const s of this.segCache) {
       const mx = (s.ax + s.bx) / 2 - target.x;
       const my = (s.ay + s.by) / 2 - target.y;
@@ -460,12 +571,14 @@ export class OsmStore {
       // that would otherwise become the new best.
       if (score < bestScore && this.insideBuilding({ x: px, y: py })) continue;
       const candHeading = normalizeHeading((Math.atan2(vx, vy) * 180) / Math.PI);
-      cands.push({ score, d, point: { x: px, y: py }, heading: candHeading });
+      cands.push({ score, d, point: { x: px, y: py }, heading: candHeading, roadId: s.roadId, bridge: s.bridge });
       if (score < bestScore) {
         bestScore = score;
         bestDist = d;
         bestPoint = { x: px, y: py };
         bestHeading = candHeading;
+        bestRoadId = s.roadId;
+        bestBridge = s.bridge;
       }
     }
     if (!bestPoint || bestDist > 500) return null;
@@ -476,23 +589,21 @@ export class OsmStore {
     const clear = cands.find((c) => {
       const rad = (c.heading * Math.PI) / 180;
       const fx = Math.sin(rad), fy = Math.cos(rad);
-      const body = [1, 0.5, 0, -0.5, -1].map((s) => ({
-        x: c.point.x + fx * s * 2.35,
-        y: c.point.y + fy * s * 2.35,
-      }));
-      return this.bodyBuildingDepth(body, 0.98) === 0;
+      return this.bodyBuildingRectDepth(c.point, fx, fy, 2.35, 0.98) === 0;
     });
     if (clear) {
       bestPoint = clear.point;
       bestHeading = clear.heading;
       bestDist = clear.d;
+      bestRoadId = clear.roadId;
+      bestBridge = clear.bridge;
     }
     const angDiff = (a: number, b: number) => Math.abs(((a - b + 540) % 360) - 180);
     const headingDeg = angDiff(bestHeading, desiredHeadingDeg) <= angDiff(normalizeHeading(bestHeading + 180), desiredHeadingDeg)
       ? bestHeading
       : normalizeHeading(bestHeading + 180);
     const ll = this.frame.lngLatFromGround(bestPoint);
-    return { lng: ll.lng, lat: ll.lat, headingDeg, dist: bestDist, ground: bestPoint };
+    return { lng: ll.lng, lat: ll.lat, headingDeg, dist: bestDist, ground: bestPoint, roadId: bestRoadId, bridge: bestBridge };
   }
 
   evictOutside(keepCx: number, keepCy: number, radiusCells: number): string[] {

@@ -4,13 +4,13 @@ import type { InputState } from '../input';
 
 const TOP_REVERSE = -14;
 
-/** Car body used for building collision: a capsule along the heading.
- *  Circles at these stations with BODY_HALF_WIDTH radius cover the full
- *  4.7 x 1.96 m rectangle (all three cars are within a few cm of it), so no
- *  part of the body, not only the centre point, can enter a wall. */
+/** Car body used for building collision: an oriented rectangle, tested
+ *  exactly against footprint polygons (SAT-style corner/vertex/edge overlap,
+ *  QA handoff 43 findings 1-2). 4.7 x 1.96 m, the envelope of all three cars.
+ *  Replaces the five-circle capsule, which was 6.66 m long (1 m bumper
+ *  standoff) and under-covered the sides between stations by 0.196 m. */
 const BODY_HALF_LEN = 2.35;
 const BODY_HALF_WIDTH = 0.98;
-const BODY_STATIONS = [1, 0.5, 0, -0.5, -1];
 
 /**
  * Per-car handling profile fed into this physics (07 §4.1, Route A,
@@ -189,16 +189,10 @@ export class VehiclePhysics {
     return { blocked: this.bodyDepth(w, store) > 0, onRoad: store.isNearRoad(w) };
   }
 
-  /** Body sample points at `at` for the current heading. */
-  private bodyPoints(at: GroundPoint): GroundPoint[] {
-    const rad = (this.headingDeg * Math.PI) / 180;
-    const fx = Math.sin(rad), fy = Math.cos(rad);
-    return BODY_STATIONS.map((s) => ({ x: at.x + fx * s * BODY_HALF_LEN, y: at.y + fy * s * BODY_HALF_LEN }));
-  }
-
-  /** Worst penetration of the car body into any building footprint (m). */
+  /** Worst penetration of the oriented car rectangle into any footprint (m). */
   private bodyDepth(at: GroundPoint, store: OsmStore): number {
-    return store.bodyBuildingDepth(this.bodyPoints(at), BODY_HALF_WIDTH);
+    const rad = (this.headingDeg * Math.PI) / 180;
+    return store.bodyBuildingRectDepth(at, Math.sin(rad), Math.cos(rad), BODY_HALF_LEN, BODY_HALF_WIDTH);
   }
 
   private enforceMovement(prev: GroundPoint, store: OsmStore, dt: number) {
@@ -230,7 +224,8 @@ export class VehiclePhysics {
         // whole body clears the wall. Only fires when prev was already
         // overlapping, so approach-from-outside collision is unchanged.
         if (prevDepth > 0) {
-          const exit = store.buildingExit(prev, BODY_HALF_WIDTH + 0.15);
+          const rad = (this.headingDeg * Math.PI) / 180;
+          const exit = store.bodyRectExit(prev, Math.sin(rad), Math.cos(rad), BODY_HALF_LEN, BODY_HALF_WIDTH);
           if (exit) {
             this.world = exit;
             this.speedMs = 0;

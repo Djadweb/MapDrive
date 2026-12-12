@@ -25,6 +25,10 @@ export interface GeoArrays {
   uv: Float32Array;
   col: Float32Array | null;
   idx: Uint32Array;
+  /** Road bucket only: OSM road id per vertex, so the car can seat on the
+   *  road the snap selected instead of a deck directly above it. Kept as a
+   *  CPU-side Float64 (OSM ids can exceed 2^32 and 2^24), not a GPU attribute. */
+  rid?: Float64Array;
 }
 
 export interface ChunkGeometry {
@@ -42,9 +46,10 @@ class Acc {
   uv: number[] = [];
   col: number[] = [];
   idx: number[] = [];
+  rid: number[] = [];
   private vtx = 0;
 
-  tri(a: V3, b: V3, c: V3, uvs: [number, number][], color?: [number, number, number]) {
+  tri(a: V3, b: V3, c: V3, uvs: [number, number][], color?: [number, number, number], roadId?: number) {
     const ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
     const vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
     let nx = uy * vz - uz * vy;
@@ -57,14 +62,15 @@ class Acc {
       this.norm.push(nx, ny, nz);
       this.uv.push(uv[0], uv[1]);
       if (color) this.col.push(color[0], color[1], color[2]);
+      this.rid.push(roadId ?? -1);
     }
     this.idx.push(this.vtx, this.vtx + 1, this.vtx + 2);
     this.vtx += 3;
   }
 
-  quad(a: V3, b: V3, c: V3, d: V3, uvs: [[number, number], [number, number], [number, number], [number, number]], color?: [number, number, number]) {
-    this.tri(a, b, c, [uvs[0], uvs[1], uvs[2]], color);
-    this.tri(a, c, d, [uvs[0], uvs[2], uvs[3]], color);
+  quad(a: V3, b: V3, c: V3, d: V3, uvs: [[number, number], [number, number], [number, number], [number, number]], color?: [number, number, number], roadId?: number) {
+    this.tri(a, b, c, [uvs[0], uvs[1], uvs[2]], color, roadId);
+    this.tri(a, c, d, [uvs[0], uvs[2], uvs[3]], color, roadId);
   }
 
   build(hasColor = false): THREE.BufferGeometry {
@@ -88,6 +94,7 @@ class Acc {
       uv: Float32Array.from(this.uv),
       col: hasColor ? Float32Array.from(this.col) : null,
       idx: Uint32Array.from(this.idx),
+      rid: this.rid.length ? Float64Array.from(this.rid) : undefined,
     };
   }
 }
@@ -224,6 +231,7 @@ export function buildChunkGeometry(
       width: number,
       vScale: number,
       uOff = 0,
+      roadId?: number,
     ) => {
       for (let i = 0; i < samples.length - 1; i++) {
         const f0 = frameAt(samples, i);
@@ -241,12 +249,12 @@ export function buildChunkGeometry(
           [u1, cum[i] / vScale],
           [u1, cum[i + 1] / vScale],
           [u0, cum[i + 1] / vScale],
-        ]);
+        ], undefined, roadId);
       }
     };
 
-    // asphalt ribbon
-    strip(roadAcc, 0.02, -half, road.widthM, 6);
+    // asphalt ribbon; negative id marks a bridge/above-grade ribbon
+    strip(roadAcc, 0.02, -half, road.widthM, 6, 0, road.bridge ? -road.id : road.id);
     // edge lines
     strip(markAcc, 0.035, -half + 0.18, 0.12, 6);
     strip(markAcc, 0.035, half - 0.3, 0.12, 6);
