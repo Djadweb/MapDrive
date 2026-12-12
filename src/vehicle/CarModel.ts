@@ -98,6 +98,11 @@ export class CarModel {
     this.root = root;
     this.group.clear();
     this.group.add(root);
+    // Normalise the model to the road: GLB origins vary (the sedans sit with
+    // their wheel centres at y=0, so the body sank ~0.35 m into the asphalt).
+    // Put the lowest point on y=0 so the group position is the tyre contact.
+    const bounds = new THREE.Box3().setFromObject(root);
+    if (Number.isFinite(bounds.min.y)) root.position.y -= bounds.min.y;
     root.traverse((o) => {
       const mesh = o as THREE.Mesh;
       if (mesh.isMesh) {

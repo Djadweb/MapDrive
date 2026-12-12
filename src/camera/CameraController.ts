@@ -52,10 +52,12 @@ export class CameraController {
       desired.set(carPos.x - fx * dist, carPos.y + 1.7, carPos.z - fz * dist);
       fov = 70;
     } else {
-      const dist = 8 + Math.min(kmh, 160) * 0.045 + this.distBias;
-      const height = 3.1 + Math.min(kmh, 160) * 0.012;
+      // Tight reference-style chase: close behind the car, low eye line, so
+      // the car fills the lower frame and the road fills the rest.
+      const dist = 5.2 + Math.min(kmh, 160) * 0.012 + this.distBias;
+      const height = 1.95 + Math.min(kmh, 160) * 0.006;
       desired.set(carPos.x - fx * dist, carPos.y + height, carPos.z - fz * dist);
-      fov = 62 + Math.min(kmh * 0.08, 16);
+      fov = 58 + Math.min(kmh * 0.06, 12);
     }
     // Building pull-up: raise until out of building footprints.
     if (this.mode !== 'top') {
@@ -77,9 +79,9 @@ export class CameraController {
     const t = carPos.clone();
     if (this.mode !== 'top') {
       const hRad = THREE.MathUtils.degToRad(headingDeg);
-      t.x += Math.sin(hRad) * 10;
-      t.z += -Math.cos(hRad) * 10;
-      t.y += 1.1;
+      t.x += Math.sin(hRad) * 7;
+      t.z += -Math.cos(hRad) * 7;
+      t.y += 1.3;
     }
     return t;
   }

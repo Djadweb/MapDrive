@@ -204,6 +204,11 @@ const store = world.store;
 const carModel = new CarModel();
 world.add(carModel.group);
 carModel.group.rotation.order = 'YXZ';
+/** Car render height at the car's own DEM sample, smoothed. The terrainY in
+ * WorldRenderer is a 20th-percentile ring average for stable ground planes, so
+ * on slopes it sits up to ~1 m below the road under the car; using it for the
+ * car buried the body in the asphalt. */
+let carVisualY: number | null = null;
 {
   const hourParam = parseFloat(params.get('hour') ?? '');
   if (Number.isFinite(hourParam)) world.localHourOverride = ((hourParam % 24) + 24) % 24;
@@ -858,6 +863,14 @@ function mainLoop(now: number) {
   if (iter >= 20) accumulator = 0;
 
   const carLocal = world.localPos(physics.world);
+  // Sit the car on its own DEM height, not the ring-averaged terrain plane.
+  const carElev = world.heightAtGame(physics.world);
+  if (carElev !== null) {
+    carVisualY = carVisualY === null ? carElev : carVisualY + (carElev - carVisualY) * (1 - Math.exp(-Math.max(dt, 0.001) * 8));
+    carLocal.y = carVisualY;
+  } else if (carVisualY !== null) {
+    carLocal.y = carVisualY;
+  }
   carModel.group.position.copy(carLocal);
   carModel.group.rotation.y = Math.PI - (physics.headingDeg * Math.PI) / 180;
   // Terrain pitch (GAME): nose up/down with the DEM slope along the heading.
