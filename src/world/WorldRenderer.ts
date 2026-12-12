@@ -337,6 +337,31 @@ export class WorldRenderer {
     return new THREE.Vector3(s.x, this.groundY, s.z);
   }
 
+  /** Heights of the DRAWN road surfaces under a point (game mode), nearest
+   * first. The chunk mesh is built from a smoothed worker DEM grid, which can
+   * differ from the runtime DEM by metres on banks and under elevated decks;
+   * visual placement must follow the mesh, not the sampler. */
+  roadHeightsAt(x: number, z: number, fromY: number): number[] {
+    const targets: THREE.Object3D[] = [];
+    for (const g of this.chunkGroups.values()) {
+      g.traverse((o) => {
+        if ((o as THREE.Mesh).isMesh && o.userData.bucket === 'road') targets.push(o);
+      });
+    }
+    this.lastRoadMeshCount = targets.length;
+    if (!targets.length) return [];
+    const rc = new THREE.Raycaster(new THREE.Vector3(x, fromY, z), new THREE.Vector3(0, -1, 0));
+    return rc.intersectObjects(targets, false).map((h) => h.point.y);
+  }
+
+  /** Highest drawn road surface under a point (debug and simple callers). */
+  roadHeightAt(x: number, z: number, fromY: number): number | null {
+    const ys = this.roadHeightsAt(x, z, fromY);
+    return ys.length ? ys[0] : null;
+  }
+  /** Debug: road meshes found by the last road probe. */
+  lastRoadMeshCount = 0;
+
   worldFromLocal(v: THREE.Vector3): GroundPoint {
     return this.frame.groundFromSceneLocal(v.x, v.z);
   }

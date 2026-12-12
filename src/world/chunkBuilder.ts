@@ -99,6 +99,7 @@ export function buildChunkFromGeometry(geometry: ChunkGeometry): THREE.Group {
     const cfg = bucketMats[b.name];
     const mesh = new THREE.Mesh(geometryFromArrays(b.arrays), cfg.mat);
     mesh.receiveShadow = cfg.receive;
+    mesh.userData.bucket = b.name; // lets the car sit on the drawn road surface
     group.add(mesh);
   }
 

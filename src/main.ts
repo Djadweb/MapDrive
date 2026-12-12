@@ -209,6 +209,8 @@ carModel.group.rotation.order = 'YXZ';
  * on slopes it sits up to ~1 m below the road under the car; using it for the
  * car buried the body in the asphalt. */
 let carVisualY: number | null = null;
+let roadProbeTimer = 0;
+let roadProbeY: number | null = null;
 {
   const hourParam = parseFloat(params.get('hour') ?? '');
   if (Number.isFinite(hourParam)) world.localHourOverride = ((hourParam % 24) + 24) % 24;
@@ -863,10 +865,25 @@ function mainLoop(now: number) {
   if (iter >= 20) accumulator = 0;
 
   const carLocal = world.localPos(physics.world);
-  // Sit the car on its own DEM height, not the ring-averaged terrain plane.
-  const carElev = world.heightAtGame(physics.world);
+  // Sit the car on the road mesh that is actually drawn (the chunk mesh is
+  // built from a smoothed worker DEM grid that can differ from the runtime
+  // sampler by metres on banks and elevated decks). Off-road, fall back to the
+  // DEM height. Smoothed so tile seams do not pop.
+  roadProbeTimer += dt;
+  if (roadProbeTimer >= 0.25 || roadProbeY === null) {
+    const ys = world.mode === 'game' ? world.roadHeightsAt(carLocal.x, carLocal.z, carLocal.y + 60) : [];
+    // Use the topmost drawn road surface. The worker's smoothed DEM grid can
+    // sit metres below the runtime sampler (bank / deck cases), so the mesh is
+    // the only reliable visual reference. Known limit: a car parked under a
+    // bridge deck would visually ride the deck; the slice cities have no such
+    // fixture, and QA records it.
+    roadProbeY = ys.length ? ys[0] : null;
+    roadProbeTimer = 0;
+  }
+  const roadY = roadProbeY;
+  const carElev = roadY === null ? world.heightAtGame(physics.world) : roadY + 0.03;
   if (carElev !== null) {
-    carVisualY = carVisualY === null ? carElev : carVisualY + (carElev - carVisualY) * (1 - Math.exp(-Math.max(dt, 0.001) * 8));
+    carVisualY = carVisualY === null ? carElev : carVisualY + (carElev - carVisualY) * (1 - Math.exp(-Math.max(dt, 0.001) * 10));
     carLocal.y = carVisualY;
   } else if (carVisualY !== null) {
     carLocal.y = carVisualY;
@@ -978,6 +995,12 @@ if (DEBUG_SURFACE) (window as unknown as { __mapDrive: MapDriveDebug }).__mapDri
     photoGroundY: Math.round(world.photoGroundY * 100) / 100,
     groundY: Math.round(world.groundY * 100) / 100,
     elevationAtCar: (() => { const h = world.heightAtGame(physics.world); return h === null ? null : Math.round(h * 10) / 10; })(),
+    carY: Math.round(carModel.group.position.y * 100) / 100,
+    carVisualY: carVisualY === null ? null : Math.round(carVisualY * 100) / 100,
+    roadProbeY: roadProbeY === null ? null : Math.round(roadProbeY * 100) / 100,
+    roadHitY: (() => { const p = carModel.group.position; const h = world.roadHeightAt(p.x, p.z, p.y + 60); return h === null ? null : Math.round(h * 100) / 100; })(),
+    roadMeshes: world.lastRoadMeshCount,
+    camY: Math.round(camController.camera.position.y * 100) / 100,
     nightFactor: Math.round(world.nightFactor * 100) / 100,
     trafficCount: world.traffic?.agentCount ?? 0,
     hasGoogleKey: !!photoKey,

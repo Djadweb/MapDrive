@@ -101,7 +101,13 @@ export class CarModel {
     // Normalise the model to the road: GLB origins vary (the sedans sit with
     // their wheel centres at y=0, so the body sank ~0.35 m into the asphalt).
     // Put the lowest point on y=0 so the group position is the tyre contact.
+    // Measure with the group at y=0: Box3 works in world space, and on a car
+    // switch the group already sits at the car's road height.
+    const savedY = this.group.position.y;
+    this.group.position.y = 0;
+    this.group.updateMatrixWorld(true);
     const bounds = new THREE.Box3().setFromObject(root);
+    this.group.position.y = savedY;
     if (Number.isFinite(bounds.min.y)) root.position.y -= bounds.min.y;
     root.traverse((o) => {
       const mesh = o as THREE.Mesh;
