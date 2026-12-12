@@ -120,7 +120,13 @@ export class VehiclePhysics {
     const h = this.handling;
     this.steerVis += clamp(steerTarget - this.steerVis, -dt * h.steerRatePerSec, dt * h.steerRatePerSec);
 
-    const accelerate = demo ? this.speedMs < 26 : input.accelerate;
+    // Throttle is surface-gated: off-road at or above the off-road cap the car
+    // coasts/brakes but cannot add speed. Without this, surfaceCap eases from
+    // topSpeed down to offRoadCap while throttle keeps adding speed, so a car
+    // leaving the road at 92 km/h peaked at 101 km/h before the cap caught it
+    // (QA handoff 47). On-road behaviour is identical (onRoad true).
+    const wantAccelerate = demo ? this.speedMs < 26 : input.accelerate;
+    const accelerate = wantAccelerate && (this.onRoad || this.speedMs < h.offRoadCapMps);
     const brake = demo ? false : input.brake;
     const handbrake = demo ? false : input.handbrake;
 
