@@ -354,12 +354,19 @@ log(`corner target area=${Math.round(centroidOf(cornerTarget.b.polygon).area)}m2
 
 // ---------------------------------------------------------------- browser
 const edge = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
+// Real-GPU acceptance default (handoff 52); COLLISION_HARNESS=swiftshader
+// retains the old 1 fps diagnostic path only.
+const HARNESS = process.env.COLLISION_HARNESS ?? 'gpu';
+const launchArgs = ['--no-first-run', '--disable-extensions'];
+if (HARNESS === 'swiftshader') launchArgs.push('--use-angle=swiftshader', '--enable-unsafe-swiftshader');
+else launchArgs.push('--window-position=0,0', '--window-size=1000,700');
 const browser = await chromium.launch({
   executablePath: edge,
-  headless: true,
-  args: ['--no-first-run', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
+  headless: HARNESS === 'swiftshader',
+  args: launchArgs,
 });
-const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+const page = await browser.newPage({ viewport: { width: HARNESS === 'swiftshader' ? 1280 : 960, height: HARNESS === 'swiftshader' ? 720 : 540 } });
+log(`HARNESS ${HARNESS} mode=${HARNESS === 'swiftshader' ? 'headless' : 'headed'}`);
 const pageErrors = [];
 page.on('pageerror', (e) => pageErrors.push(String(e)));
 try {
@@ -594,11 +601,13 @@ try {
     const maxSink = runSamples.length ? Math.max(...runSamples.map((p) => p.sink)) : NaN;
     const badSink = runSamples.filter((p) => p.sink > 0.12).length;
     let maxStep = 0;
+    let maxDownStep = 0;
     let maxGrade = 0;
     const topSteps = [];
     for (let i = 1; i < runSamples.length; i++) {
       const dy = runSamples[i].y - runSamples[i - 1].y;
       if (dy > maxStep) maxStep = dy;
+      if (-dy > maxDownStep) maxDownStep = -dy;
       if (runSamples[i].stepDist > 0.5 && dy / runSamples[i].stepDist > maxGrade) maxGrade = dy / runSamples[i].stepDist;
       if (dy > 0.3) topSteps.push({ i, dy: +dy.toFixed(2), dist: +runSamples[i].stepDist.toFixed(2), kmh: runSamples[i].kmh });
     }
@@ -608,11 +617,12 @@ try {
     const elevDelta = runSamples.length >= 2 ? runSamples[runSamples.length - 1].y - runSamples[0].y : 0;
     const onRoadCount = runSamples.filter((p) => p.onRoad).length;
     const runGround = runSamples.length >= 2 ? runSamples[runSamples.length - 1].runM : 0;
-    log(`slopeDist=${distS.toFixed(0)}m runOdom=${runGround.toFixed(0)}m samples=${runSamples.length} elevationDelta=${elevDelta.toFixed(2)}m maxSink=${Number.isFinite(maxSink) ? maxSink.toFixed(3) : 'n/a'}m badSink=${badSink} maxUpStep=${maxStep.toFixed(3)}m maxGrade=${(maxGrade * 100).toFixed(1)}% onRoad=${onRoadCount}/${runSamples.length}`);
+    log(`slopeDist=${distS.toFixed(0)}m runOdom=${runGround.toFixed(0)}m samples=${runSamples.length} elevationDelta=${elevDelta.toFixed(2)}m maxSink=${Number.isFinite(maxSink) ? maxSink.toFixed(3) : 'n/a'}m badSink=${badSink} maxUpStep=${maxStep.toFixed(3)}m maxDownStep=${maxDownStep.toFixed(3)}m maxGrade=${(maxGrade * 100).toFixed(1)}% onRoad=${onRoadCount}/${runSamples.length}`);
     check('B1 slope run covered >= 200 m', distS >= 200 && runGround >= 195, `ground ${distS.toFixed(0)}m / run odom ${runGround.toFixed(0)}m`);
     check('B2 run has a real elevation change (>= 1.0 m)', Math.abs(elevDelta) >= 1.0, `delta ${elevDelta.toFixed(2)}m`);
     check('B3 car never sinks under the picked drawn road on the slope', runSamples.length >= 20 && badSink === 0, `max sink ${Number.isFinite(maxSink) ? maxSink.toFixed(3) : 'n/a'}m over ${runSamples.length} polls`);
     check('B4 upward step and grade stay bounded', maxStep <= 0.6 && maxGrade <= 0.25, `max step ${maxStep.toFixed(3)}m, max grade ${(maxGrade * 100).toFixed(1)}%`);
+    check('B4b downward per-poll step stays bounded (handoff 52)', maxDownStep <= 0.6, `max down step ${maxDownStep.toFixed(3)}m`);
     check('B5 car stays on the road for the slope run', onRoadCount >= Math.floor(runSamples.length * 0.9), `on-road ${onRoadCount}/${runSamples.length}`);
   }
 

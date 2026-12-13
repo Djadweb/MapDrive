@@ -211,6 +211,11 @@ carModel.group.rotation.order = 'YXZ';
 let carVisualY: number | null = null;
 let roadProbeTimer = 0;
 let roadProbeY: number | null = null;
+/** Smoothed grade from the same drawn road/terrain surface used by seating.
+ * Shared by physics gravity and the car's visual pitch; raw rooftop DEM is
+ * never used for either (handoff 52). Recomputed at 10 Hz, not per substep. */
+let roadGradeSlope: number | null = null;
+let roadGradeTimer = 0;
 /** True after a boot snap or travelTo: the next road probe must seed the
  *  visual height from the drawn road at the snapped point (topmost), not from
  *  the stale DEM/ground carVisualY. Otherwise a deck 18 m above that reference
@@ -395,6 +400,13 @@ function snapNow(alignHeading: boolean) {
   physics.world = { ...s.ground };
   snappedRoadId = s.roadId;
   snappedRoadIsBridge = s.bridge;
+  // A boot/travel is a new vertical reference frame. Do not let the previous
+  // city's seat or grade vote on the new road while its mesh streams in.
+  carVisualY = null;
+  roadProbeY = null;
+  roadGradeSlope = null;
+  roadGradeTimer = 0;
+  physics.roadGrade = null;
   if (alignHeading || !params.get('heading')) physics.headingDeg = s.headingDeg;
   return true;
 }
@@ -959,6 +971,46 @@ function updateHud() {
   fpsValue.textContent = `${Math.round(fps)} FPS`;
 }
 
+function nearestRoadHeight(ys: number[], referenceY: number): number {
+  return ys.reduce((a, b) => (Math.abs(b - referenceY) < Math.abs(a - referenceY) ? b : a), ys[0]);
+}
+
+/** Road-consistent height for the 10 Hz grade sampler. Uses the nearest drawn
+ * surface to the current seat, never the highest ribbon and never raw DSM. */
+function roadOrTerrainHeight(w: GroundPoint, referenceY: number | null): number | null {
+  if (world.mode === 'game') {
+    const local = world.localPos(w);
+    const fromY = (referenceY ?? world.groundY) + 80;
+    const ys = world.roadHeightsAt(local.x, local.z, fromY);
+    if (ys.length) return nearestRoadHeight(ys, referenceY ?? ys[0]);
+  }
+  return world.terrainHeightAt(w);
+}
+
+function updateRoadGrade(dt: number) {
+  roadGradeTimer += dt;
+  if (roadGradeTimer < 0.1 && roadGradeSlope !== null) {
+    physics.roadGrade = roadGradeSlope;
+    return;
+  }
+  const elapsed = Math.max(0.001, roadGradeTimer);
+  roadGradeTimer = 0;
+  const rad = (physics.headingDeg * Math.PI) / 180;
+  const fx = Math.sin(rad), fy = Math.cos(rad);
+  const ref = carVisualY ?? roadProbeY ?? world.terrainHeightAt(physics.world);
+  const here = roadProbeY ?? roadOrTerrainHeight(physics.world, ref);
+  const ahead = roadOrTerrainHeight({ x: physics.world.x + fx * 4, y: physics.world.y + fy * 4 }, here ?? ref);
+  const behind = roadOrTerrainHeight({ x: physics.world.x - fx * 4, y: physics.world.y - fy * 4 }, here ?? ref);
+  if (ahead !== null && behind !== null) {
+    // A junction must not become an impulse. Real hills (including the >20%
+    // Rue Monge fixture) remain well inside this sanity bound.
+    const raw = Math.max(-0.5, Math.min(0.5, (ahead - behind) / 8));
+    const alpha = 1 - Math.exp(-elapsed * 5);
+    roadGradeSlope = roadGradeSlope === null ? raw : roadGradeSlope + (raw - roadGradeSlope) * alpha;
+  }
+  physics.roadGrade = roadGradeSlope;
+}
+
 // ---------------------------------------------------------------- main loop
 let lastTime = performance.now();
 let accumulator = 0;
@@ -979,10 +1031,11 @@ function mainLoop(now: number) {
   if (dt > 0.1) dt = 0.1;
   if (document.hidden) return;
 
+  updateRoadGrade(dt);
   accumulator += dt;
   let iter = 0;
   while (accumulator >= STEP && iter < 20) {
-    if (booted) physics.step(STEP, input.state, store, demo, (w) => world.heightAtGame(w));
+    if (booted) physics.step(STEP, input.state, store, demo, undefined);
     // WD-05 explainer (07 §4.4, handoff 35 §3): once per save profile, only
     // on a real road-lock revert, never on boot/settings/toggle or buildings.
     if (physics.roadLockBlockedThisStep && !roadLockExplained) {
@@ -996,11 +1049,9 @@ function mainLoop(now: number) {
   if (iter >= 20) accumulator = 0;
 
   const carLocal = world.localPos(physics.world);
-  // Sit the car on the road mesh that is actually drawn (the chunk mesh is
-  // built from a smoothed worker DEM grid that can differ from the runtime
-  // sampler by metres on banks and elevated decks). Off-road, fall back to the
-  // DEM height. Probed at 10 Hz; a step up is applied instantly and only
-  // settling down is smoothed, so the body never dips under the asphalt.
+  // Sit on the road mesh actually drawn from the world-locked worker lattice.
+  // Probed at 10 Hz: nearest surface to the current seat, then bounded vertical
+  // motion. Boot/travel seeding is the only immediate placement path.
   roadProbeTimer += dt;
   if (roadProbeTimer >= 0.1 || roadProbeY === null) {
     const ys = world.mode === 'game' ? world.roadHeightsAt(carLocal.x, carLocal.z, carLocal.y + 60) : [];
@@ -1025,27 +1076,34 @@ function mainLoop(now: number) {
         if (allReady || performance.now() - roadBandSnapAt > 20000) {
           const dem = world.heightAtGame(physics.world);
           const top = ys.reduce((a, b) => Math.max(a, b), ys[0]);
-          // A surface more than 10 m above the terrain is a deck: seat on it.
-          // Otherwise seat on the surface nearest the terrain, so a snap onto
-          // a lower road under a bridge keeps that road instead of the deck
-          // overhead (QA handoff 43 section 9).
-          const deckHigh = snappedRoadIsBridge || (dem !== null && top - dem > 10);
-          pick = deckHigh || dem === null
-            ? top
-            : ys.reduce((a, b) => (Math.abs(b - dem) < Math.abs(a - dem) ? b : a), ys[0]);
+          // Prefer the exact road selected by snapToRoad. Bridge ribbons carry
+          // a negative visual id, so use the same signed identity. This avoids
+          // seeding a lower road onto an overhead deck merely because it is
+          // high, and keeps a lower-road snap under that deck (handoff 52).
+          const signedRoadId = snappedRoadIsBridge ? -snappedRoadId : snappedRoadId;
+          const exact = snappedRoadId >= 0
+            ? world.roadHeightsForRoadAt(carLocal.x, carLocal.z, carLocal.y + 80, signedRoadId)
+            : [];
+          if (exact.length) {
+            pick = nearestRoadHeight(exact, dem ?? exact[0]);
+          } else {
+            // Fallback for a mesh that has not uploaded yet: a surface >10 m
+            // above terrain is a deck; otherwise choose the terrain-nearest.
+            const deckHigh = snappedRoadIsBridge || (dem !== null && top - dem > 10);
+            pick = deckHigh || dem === null
+              ? top
+              : nearestRoadHeight(ys, dem);
+          }
           carVisualY = pick + 0.03;
           roadBandSnapInit = false;
         }
       } else {
-        const ref = carVisualY ?? world.heightAtGame(physics.world) ?? ys[0];
-        // Asymmetric band: stacked junction ribbons sit ~1.2 m apart and the
-        // visible one is the top, so allow +1.5 m upward. Downward 3.5 m keeps
-        // settling smooth. A bridge deck 3-4 m overhead must stay out, or the
-        // car pops onto it while driving under (QA handoff 43 section 9).
-        const band = ys.filter((y) => y - ref <= 1.5 && ref - y <= 3.5);
-        pick = band.length
-          ? band.reduce((a, b) => Math.max(a, b), band[0])
-          : ys.reduce((a, b) => (Math.abs(b - ref) < Math.abs(a - ref) ? b : a), ys[0]);
+        const ref = carVisualY ?? world.terrainHeightAt(physics.world) ?? ys[0];
+        // Follow the nearest appropriate drawn surface to the CURRENT seat.
+        // Duplicate segments are gone, so there is no reason to prefer a
+        // higher ribbon; a bridge deck overhead is never the nearest surface
+        // while the car is correctly driving on the lower road (handoff 52).
+        pick = nearestRoadHeight(ys, ref);
       }
     }
     roadProbeY = pick;
@@ -1061,24 +1119,32 @@ function mainLoop(now: number) {
       ? (world.terrainHeightAt(physics.world) ?? world.heightAtGame(physics.world))
       : roadY + 0.03;
   if (carElev !== null) {
-    if (carVisualY === null || carElev >= carVisualY) carVisualY = carElev;
-    else carVisualY += (carElev - carVisualY) * (1 - Math.exp(-Math.max(dt, 0.001) * 14));
+    if (carVisualY === null) {
+      carVisualY = carElev; // explicit boot/travel initialization only
+    } else {
+      // Bounded vertical motion, including enough rise rate for a genuine
+      // climb at the current speed. Never snap upward to a new candidate;
+      // world-locked geometry and nearest-surface selection remove the need
+      // for the old instant-up/slow-down asymmetry.
+      const frameDt = Math.max(dt, 0.001);
+      const gradeRate = Math.abs(physics.speedMs) * Math.min(0.5, Math.abs(roadGradeSlope ?? 0));
+      const riseRate = 12 + gradeRate;
+      const fallRate = 18 + gradeRate * 2;
+      const blend = 1 - Math.exp(-frameDt * 14);
+      const wanted = (carElev - carVisualY) * blend;
+      const step = Math.max(-fallRate * frameDt, Math.min(riseRate * frameDt, wanted));
+      carVisualY += step;
+    }
     carLocal.y = carVisualY;
   } else if (carVisualY !== null) {
     carLocal.y = carVisualY;
   }
   carModel.group.position.copy(carLocal);
   carModel.group.rotation.y = Math.PI - (physics.headingDeg * Math.PI) / 180;
-  // Terrain pitch (GAME): nose up/down with the DEM slope along the heading.
+  // Road-consistent pitch: the same smoothed grade used by physics, never a
+  // separate raw-rooftop DEM slope that could make the body buck on the spot.
   {
-    let targetPitch = 0;
-    if (world.mode === 'game') {
-      const hRad = (physics.headingDeg * Math.PI) / 180;
-      const fx = Math.sin(hRad), fy = Math.cos(hRad);
-      const hF = world.heightAtGame({ x: physics.world.x + fx * 2.2, y: physics.world.y + fy * 2.2 });
-      const hB = world.heightAtGame({ x: physics.world.x - fx * 2.2, y: physics.world.y - fy * 2.2 });
-      if (hF !== null && hB !== null) targetPitch = -Math.atan2(hF - hB, 4.4);
-    }
+    const targetPitch = world.mode === 'game' && roadGradeSlope !== null ? -Math.atan(roadGradeSlope) : 0;
     const kp = Math.min(1, Math.max(dt, 0.001) * 6);
     carModel.group.rotation.x += (targetPitch - carModel.group.rotation.x) * kp;
   }

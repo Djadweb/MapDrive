@@ -8,7 +8,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { BuildingData, ChunkData } from '../map-data/osm';
 import { CELL_SIZE } from '../map-data/osm';
 import type { GroundPoint } from '../geo';
-import { hash01 } from './textures';
+import { hash01 } from './hash';
 import type { InfillBuilding } from './infill';
 
 type V3 = THREE.Vector3;
@@ -137,6 +137,24 @@ function pointInPoly(x: number, y: number, poly: GroundPoint[]): boolean {
   return inside;
 }
 
+/**
+ * A sampled road segment has exactly one visual owner: the cell containing its
+ * midpoint. Every cell still retains the complete RoadData for physics, but a
+ * neighbour never redraws this segment. Tangents are evaluated on the full
+ * curve, so the shared endpoint has identical position and frame on both sides.
+ */
+export function roadSegmentOwnedByCell(
+  cellX: number,
+  cellY: number,
+  anchor: GroundPoint,
+  a: { x: number; z: number },
+  b: { x: number; z: number },
+): boolean {
+  const wx = anchor.x + (a.x + b.x) / 2;
+  const wy = anchor.y - (a.z + b.z) / 2;
+  return Math.floor(wx / CELL_SIZE) === cellX && Math.floor(wy / CELL_SIZE) === cellY;
+}
+
 // ---------------------------------------------------------------- chunk geometry
 export function buildChunkGeometry(
   data: ChunkData,
@@ -199,25 +217,54 @@ export function buildChunkGeometry(
       : curvePoints(r.pts.map((p) => L(p))),
   }));
 
-  // Junction points: road endpoints landing near another road.
-  const junctionPts: { p: V3; radius: number }[] = [];
+  // Junction points: road endpoints landing near another road. The expanded
+  // assembly repeats the same junction in many cells, so dedupe by 3D point
+  // and draw the patch only in its owning cell. Different-height bridge
+  // junctions deliberately survive the dedupe.
+  const junctionMap = new Map<string, { p: V3; radius: number }>();
   for (const { road, samples } of roadCurves) {
     for (const end of [samples[0], samples[samples.length - 1]]) {
       for (const other of roadCurves) {
-        if (other.road === road) continue;
+        // Other sampled parts of the same OSM way (including a repeated MVT
+        // feature) are the same road, not a junction with itself.
+        if (other.road.id === road.id && other.road.bridge === road.bridge) continue;
         for (let i = 0; i < other.samples.length - 1; i++) {
           const a = other.samples[i], b = other.samples[i + 1];
           if (distPtSeg2(end.x, end.z, a.x, a.z, b.x, b.z) < 3) {
-            junctionPts.push({ p: end.clone(), radius: Math.max(road.widthM, other.road.widthM) / 2 + 2 });
+            const key = `${end.x.toFixed(2)},${end.y.toFixed(2)},${end.z.toFixed(2)}`;
+            const radius = Math.max(road.widthM, other.road.widthM) / 2 + 2;
+            const prior = junctionMap.get(key);
+            if (prior) prior.radius = Math.max(prior.radius, radius);
+            else junctionMap.set(key, { p: end.clone(), radius });
             break;
           }
         }
       }
     }
   }
-  const nearJunction = (p: V3) => junctionPts.some((j) => Math.hypot(p.x - j.p.x, p.z - j.p.z) < j.radius + 3);
+  const allJunctionPts = [...junctionMap.values()];
+  const junctionPts = allJunctionPts.filter((j) => {
+    const wx = anchor.x + j.p.x, wy = anchor.y - j.p.z;
+    return Math.floor(wx / CELL_SIZE) === data.cellX && Math.floor(wy / CELL_SIZE) === data.cellY;
+  });
+  const nearJunction = (p: V3) => allJunctionPts.some((j) => Math.hypot(p.x - j.p.x, p.z - j.p.z) < j.radius + 3);
 
+  // Overlapping source MVTs can repeat the same OSM part inside ONE cell.
+  // Claim by signed road id + exact segment endpoints so genuine different
+  // roads/parts and bridge/lower-road pairs survive, but identical ribbons
+  // cannot be emitted twice.
+  const claimedRoadSegments = new Set<string>();
   for (const { road, samples } of roadCurves) {
+    const ownedSegments = samples.map((a, i) => {
+      if (i + 1 >= samples.length) return false;
+      const b = samples[i + 1];
+      if (!roadSegmentOwnedByCell(data.cellX, data.cellY, anchor, a, b)) return false;
+      const signedId = road.bridge ? -road.id : road.id;
+      const key = `${signedId}:${a.x.toFixed(4)},${a.z.toFixed(4)}:${b.x.toFixed(4)},${b.z.toFixed(4)}`;
+      if (claimedRoadSegments.has(key)) return false;
+      claimedRoadSegments.add(key);
+      return true;
+    });
     const half = road.widthM / 2;
     const isHighway = road.roadClass === 'motorway' || road.roadClass === 'trunk';
     // cumulative lengths for UV / dash placement
@@ -234,6 +281,7 @@ export function buildChunkGeometry(
       roadId?: number,
     ) => {
       for (let i = 0; i < samples.length - 1; i++) {
+        if (!ownedSegments[i]) continue;
         const f0 = frameAt(samples, i);
         const f1 = frameAt(samples, i + 1);
         const mk = (f: ReturnType<typeof frameAt>, off: number, yy: number) =>
@@ -260,6 +308,7 @@ export function buildChunkGeometry(
     strip(markAcc, 0.035, half - 0.3, 0.12, 6);
     // centre dashes (skip near junctions)
     for (let i = 0; i < samples.length - 1; i++) {
+      if (!ownedSegments[i]) continue;
       const segLen = cum[i + 1] - cum[i];
       if (segLen === 0) continue;
       const dashStart = Math.floor(cum[i] / 6) * 6;

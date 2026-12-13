@@ -116,9 +116,19 @@ export function shrinkAwayFromRoads(b: BuildingData, roads: RoadData[]): Buildin
   return { ...b, polygon: poly, minX, maxX, minY, maxY };
 }
 
-/** Catmull-Rom samples (~4 m spacing) of a road centreline, ground points. */
+/** Catmull-Rom samples (~4 m spacing) of a road centreline, ground points.
+ * Two-point ways are subdivided too: visual segment ownership must never assign
+ * a hundreds-of-metres straight segment to just one cell. */
 export function sampleRoadPoints(pts: GroundPoint[]): GroundPoint[] {
-  if (pts.length < 3) return pts;
+  if (pts.length < 2) return pts;
+  if (pts.length === 2) {
+    const len = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    const n = Math.max(1, Math.round(len / 4));
+    return Array.from({ length: n + 1 }, (_, i) => {
+      const t = i / n;
+      return { x: pts[0].x + (pts[1].x - pts[0].x) * t, y: pts[0].y + (pts[1].y - pts[0].y) * t };
+    });
+  }
   const curve = new THREE.CatmullRomCurve3(
     pts.map((p) => new THREE.Vector3(p.x, p.y, 0)),
     false,

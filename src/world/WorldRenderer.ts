@@ -106,6 +106,8 @@ export class WorldRenderer {
   private lastCarElev: number | null = null;
   private lastElevCellKey = '';
   private chunkGroups = new Map<string, THREE.Group>();
+  private roadTargets: THREE.Object3D[] = [];
+  private roadTargetsDirty = true;
   private quality: QualitySettings;
   private bigGround: THREE.Mesh;
   private bigGroundTex: THREE.Texture;
@@ -337,17 +339,25 @@ export class WorldRenderer {
     return new THREE.Vector3(s.x, this.groundY, s.z);
   }
 
+  private roadTargetList(): THREE.Object3D[] {
+    if (this.roadTargetsDirty) {
+      this.roadTargets = [];
+      for (const g of this.chunkGroups.values()) {
+        g.traverse((o) => {
+          if ((o as THREE.Mesh).isMesh && o.userData.bucket === 'road') this.roadTargets.push(o);
+        });
+      }
+      this.roadTargetsDirty = false;
+    }
+    return this.roadTargets;
+  }
+
   /** Heights of the DRAWN road surfaces under a point (game mode), nearest
    * first. The chunk mesh is built from a smoothed worker DEM grid, which can
    * differ from the runtime DEM by metres on banks and under elevated decks;
    * visual placement must follow the mesh, not the sampler. */
   roadHeightsAt(x: number, z: number, fromY: number): number[] {
-    const targets: THREE.Object3D[] = [];
-    for (const g of this.chunkGroups.values()) {
-      g.traverse((o) => {
-        if ((o as THREE.Mesh).isMesh && o.userData.bucket === 'road') targets.push(o);
-      });
-    }
+    const targets = this.roadTargetList();
     this.lastRoadMeshCount = targets.length;
     if (!targets.length) return [];
     const rc = new THREE.Raycaster(new THREE.Vector3(x, fromY, z), new THREE.Vector3(0, -1, 0));
@@ -359,12 +369,7 @@ export class WorldRenderer {
    *  a bridge deck directly above the snapped lower road is ignored, while a
    *  snap onto the deck itself returns the deck height. */
   roadHeightsForRoadAt(x: number, z: number, fromY: number, roadId: number): number[] {
-    const targets: THREE.Object3D[] = [];
-    for (const g of this.chunkGroups.values()) {
-      g.traverse((o) => {
-        if ((o as THREE.Mesh).isMesh && o.userData.bucket === 'road') targets.push(o);
-      });
-    }
+    const targets = this.roadTargetList();
     if (!targets.length) return [];
     const rc = new THREE.Raycaster(new THREE.Vector3(x, fromY, z), new THREE.Vector3(0, -1, 0));
     const out: number[] = [];
@@ -382,12 +387,7 @@ export class WorldRenderer {
    *  selected, not the deck; a snap onto the deck itself uses the unfiltered
    *  list instead. */
   roadHeightsNonBridgeAt(x: number, z: number, fromY: number): number[] {
-    const targets: THREE.Object3D[] = [];
-    for (const g of this.chunkGroups.values()) {
-      g.traverse((o) => {
-        if ((o as THREE.Mesh).isMesh && o.userData.bucket === 'road') targets.push(o);
-      });
-    }
+    const targets = this.roadTargetList();
     if (!targets.length) return [];
     const rc = new THREE.Raycaster(new THREE.Vector3(x, fromY, z), new THREE.Vector3(0, -1, 0));
     const out: number[] = [];
@@ -458,6 +458,7 @@ export class WorldRenderer {
     const group = buildChunkFromGeometry(result.geometry);
     group.visible = this.mode === 'game';
     this.chunkGroups.set(key, group);
+    this.roadTargetsDirty = true;
     this.scene.add(group);
   }
 
@@ -528,11 +529,15 @@ export class WorldRenderer {
       this.failCell(cs, 'elevation');
       return;
     }
+    // The visual grid covers cell +/-32 m, then rounds OUT to global 16 m
+    // nodes (up to another 16 m), and every node samples a 30 m smoothing
+    // ring. Include all of it: +/-80 m. Two neighbouring jobs must see the
+    // same taps for a shared node or the lattice alone cannot remove seams.
     const bounds = {
-      x0: cs.cx * CELL_SIZE - 32,
-      x1: (cs.cx + 1) * CELL_SIZE + 32,
-      y0: cs.cy * CELL_SIZE - 32,
-      y1: (cs.cy + 1) * CELL_SIZE + 32,
+      x0: cs.cx * CELL_SIZE - 80,
+      x1: (cs.cx + 1) * CELL_SIZE + 80,
+      y0: cs.cy * CELL_SIZE - 80,
+      y1: (cs.cy + 1) * CELL_SIZE + 80,
     };
     const snap = this.elevation.snapshotForBounds(bounds);
     if (!snap.complete) {
@@ -793,6 +798,7 @@ ls and reschedule (Retry button + online event). */
       this.disposeGroup(group);
     }
     this.chunkGroups.clear();
+    this.roadTargetsDirty = true;
     this.lastElevCellKey = '';
     this.lastCarCellKey = '';
     this.lastCarWorld = null;
@@ -846,6 +852,7 @@ ls and reschedule (Retry button + online event). */
           this.scene.remove(group);
           this.disposeGroup(group);
           this.chunkGroups.delete(key);
+          this.roadTargetsDirty = true;
         }
         unloaded = true;
       }

@@ -58,6 +58,10 @@ export class VehiclePhysics {
   odometerM = 0;
   steerVis = 0;
   onRoad = true;
+  /** Smoothed road-consistent grade supplied by the renderer at 10 Hz. When
+   * set, this replaces direct height sampling so raw DSM rooftops cannot kick
+   * the speed. Null until the first valid sample / in offline probes. */
+  roadGrade: number | null = null;
   surfaceCap = SEDAN_HANDLING.topSpeedMps;
   /** Active per-car handling (07 §4.1). Set from CarDef via setHandling()
    *  at boot and on every car change; defaults to the Sedan profile so
@@ -151,19 +155,20 @@ export class VehiclePhysics {
       this.speedMs = Math.abs(this.speedMs) <= decel ? 0 : this.speedMs - Math.sign(this.speedMs) * decel;
     }
 
-    // Gravity along the road grade (arcade-scaled): sample DEM height a few
-    // metres ahead/behind along the heading. Only acts when moving or when
-    // the driver is applying throttle/brake, so a parked car stays parked.
-    if (heightAt && (accelerate || brake || demo || Math.abs(this.speedMs) > 1)) {
-      const hRad0 = (this.headingDeg * Math.PI) / 180;
-      const fx = Math.sin(hRad0), fy = Math.cos(hRad0);
-      const hAhead = heightAt({ x: this.world.x + fx * 4, y: this.world.y + fy * 4 });
-      const hBehind = heightAt({ x: this.world.x - fx * 4, y: this.world.y - fy * 4 });
-      const hHere = heightAt(this.world);
-      if (hAhead !== null && hBehind !== null && hHere !== null) {
-        const grade = (hAhead - hBehind) / 8; // rise per metre along heading
-        this.speedMs -= 9.81 * grade * dt * 0.75;
+    // Gravity along a smooth road-consistent grade. The renderer supplies
+    // roadGrade at 10 Hz from the same drawn surface used for seating; the
+    // heightAt path is only an offline/test fallback, never the live raw DSM.
+    if (accelerate || brake || demo || Math.abs(this.speedMs) > 1) {
+      let grade = this.roadGrade;
+      if (grade === null && heightAt) {
+        const hRad0 = (this.headingDeg * Math.PI) / 180;
+        const fx = Math.sin(hRad0), fy = Math.cos(hRad0);
+        const hAhead = heightAt({ x: this.world.x + fx * 4, y: this.world.y + fy * 4 });
+        const hBehind = heightAt({ x: this.world.x - fx * 4, y: this.world.y - fy * 4 });
+        const hHere = heightAt(this.world);
+        if (hAhead !== null && hBehind !== null && hHere !== null) grade = (hAhead - hBehind) / 8;
       }
+      if (grade !== null) this.speedMs -= 9.81 * grade * dt * 0.75;
     }
 
     const capTarget = this.onRoad ? h.topSpeedMps : h.offRoadCapMps;

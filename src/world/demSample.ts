@@ -151,33 +151,44 @@ export function smoothedDemHeightAt(
 }
 
 /**
- * Height-grid sampler for chunk geometry: smoothed heights on a regular
- * ground grid over `bounds`, bilinear between nodes (null outside / where
- * DEM coverage is missing). Grid nodes outside DEM coverage are null.
+ * World-locked terrain lattice. Every chunk samples the same global grid
+ * nodes, independent of its own origin. 16 m divides neither the 300 m cell
+ * nor its margin by design: the grid must NOT restart at cell boundaries.
+ */
+export const WORLD_HEIGHT_GRID_STEP_M = 16;
+
+/**
+ * Height-grid sampler for chunk geometry: smoothed heights on the global
+ * ground lattice, bilinear between nodes. Adjacent cells therefore return
+ * identical heights at identical ground points, including their shared edge.
+ * `bounds` only selects which global nodes to cover; it never shifts them.
  */
 export function buildHeightGridSampler(
   tiles: DemTilePixels[],
   frame: GeoFrame,
   zoom: number,
   bounds: GroundBounds,
-  nodesPerSide = 21,
+  gridStepM = WORLD_HEIGHT_GRID_STEP_M,
 ): (w: GroundPoint) => number | null {
-  const cols = nodesPerSide;
-  const rows = nodesPerSide;
+  const step = gridStepM;
+  const x0 = Math.floor(bounds.x0 / step) * step;
+  const x1 = Math.ceil(bounds.x1 / step) * step;
+  const y0 = Math.floor(bounds.y0 / step) * step;
+  const y1 = Math.ceil(bounds.y1 / step) * step;
+  const cols = Math.round((x1 - x0) / step) + 1;
+  const rows = Math.round((y1 - y0) / step) + 1;
   const values: (number | null)[] = new Array(cols * rows).fill(null);
-  const stepX = (bounds.x1 - bounds.x0) / (cols - 1);
-  const stepY = (bounds.y1 - bounds.y0) / (rows - 1);
   for (let j = 0; j < rows; j++) {
     for (let i = 0; i < cols; i++) {
       values[j * cols + i] = smoothedDemHeightAt(tiles, frame, zoom, {
-        x: bounds.x0 + i * stepX,
-        y: bounds.y0 + j * stepY,
+        x: x0 + i * step,
+        y: y0 + j * step,
       });
     }
   }
   return (w: GroundPoint) => {
-    const fx = (w.x - bounds.x0) / stepX;
-    const fy = (w.y - bounds.y0) / stepY;
+    const fx = (w.x - x0) / step;
+    const fy = (w.y - y0) / step;
     const ix = Math.floor(fx);
     const iy = Math.floor(fy);
     const tx = fx - ix;
@@ -190,13 +201,11 @@ export function buildHeightGridSampler(
     const v10 = at(ix + 1, iy);
     const v01 = at(ix, iy + 1);
     const v11 = at(ix + 1, iy + 1);
-    // Outside the grid or any missing corner: fall back to nearest node /
-    // direct smoothed sample so geometry never invents a flat 0 shelf
-    // silently beyond coverage — callers treat null as "no height".
+    // A missing corner must not clamp to a different per-cell edge node and
+    // create a plateau/step. Use the same global smoothed sample instead;
+    // complete worker snapshots make this a rare outside-coverage fallback.
     if (v00 === null || v10 === null || v01 === null || v11 === null) {
-      const cx = Math.max(0, Math.min(cols - 1, Math.round(fx)));
-      const cy = Math.max(0, Math.min(rows - 1, Math.round(fy)));
-      return values[cy * cols + cx];
+      return smoothedDemHeightAt(tiles, frame, zoom, w);
     }
     const top = v00 + (v10 - v00) * tx;
     const bottom = v01 + (v11 - v01) * tx;
