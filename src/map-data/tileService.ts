@@ -34,21 +34,31 @@ const TILEJSON_URL = 'https://tiles.openfreemap.org/planet';
 
 export class TileService {
   private cache: ByteLruCache<RawTile>;
+  /** Full-coverage building/land tiles (Shortbread schema, all OSM footprints). */
+  private detailCache: ByteLruCache<RawTile>;
   private template: string | null = null;
   private templateInflight: Promise<string | null> | null = null;
+  private readonly detailTemplate = 'https://vector.openstreetmap.org/shortbread_v1/{z}/{x}/{y}.mvt';
   private concurrency: number;
   /** Tile keys whose last fetch failed (for StreamStatus/debug). */
   readonly failures = new Set<string>();
+  readonly detailFailures = new Set<string>();
   tileFetches = 0;
+  detailFetches = 0;
   tileCacheHits = 0;
 
   constructor(cacheMiB: number, concurrency = 4) {
     this.cache = new ByteLruCache<RawTile>(cacheMiB * 1024 * 1024);
+    this.detailCache = new ByteLruCache<RawTile>(Math.max(4, Math.round(cacheMiB * 0.6)) * 1024 * 1024);
     this.concurrency = Math.max(1, concurrency);
   }
 
   get cacheBytes(): number {
     return this.cache.totalBytes;
+  }
+
+  get detailCacheBytes(): number {
+    return this.detailCache.totalBytes;
   }
 
   get cacheTiles(): number {
@@ -57,12 +67,15 @@ export class TileService {
 
   setLimits(cacheMiB: number, concurrency: number) {
     this.cache.setCapBytes(cacheMiB * 1024 * 1024);
+    this.detailCache.setCapBytes(Math.max(4, Math.round(cacheMiB * 0.6)) * 1024 * 1024);
     this.concurrency = Math.max(1, concurrency);
   }
 
   /** Publish the pin set (tiles needed by currently desired cells). */
   setPins(keys: Iterable<string>) {
-    this.cache.setPins(keys);
+    const arr = [...keys];
+    this.cache.setPins(arr);
+    this.detailCache.setPins(arr);
   }
 
   private async tileTemplate(): Promise<string | null> {
@@ -125,6 +138,39 @@ export class TileService {
   }
 
   /**
+   * Full-detail Shortbread tile (buildings without the z14 height filter,
+   * complete landcover, water, sites, pedestrian areas). Best-effort: a
+   * missing detail tile falls back to the OpenMapTiles buildings.
+   */
+  private async fetchDetailTile(z: number, txRaw: number, ty: number): Promise<RawTile | null> {
+    const n = Math.pow(2, z);
+    const tx = wrapTx(txRaw, n);
+    const key = tileKey(z, tx, ty);
+    const hit = this.detailCache.get(key);
+    if (hit) return hit;
+    const url = this.detailTemplate
+      .replace('{z}', String(z))
+      .replace('{x}', String(tx))
+      .replace('{y}', String(ty));
+    try {
+      const res = await fetchWithRetry(url, {}, { timeoutMs: 12000 });
+      if (!res.ok) {
+        this.detailFailures.add(key);
+        return null;
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const tile: RawTile = { z, tx, ty, bytes };
+      this.detailFetches++;
+      this.detailFailures.delete(key);
+      this.detailCache.set(key, tile, bytes.byteLength);
+      return tile;
+    } catch {
+      this.detailFailures.add(key);
+      return null;
+    }
+  }
+
+  /**
    * Ensure every tile in range is cached (parallel, capped concurrency).
    * Returns the tiles that are available; range keys still in `failures`
    * after this call need a retry (coordinator decides via return value).
@@ -161,13 +207,49 @@ export class TileService {
     return out;
   }
 
+  /** Best-effort ensure of the full-detail (Shortbread) tiles for a range. */
+  async ensureDetailRange(range: TileRange): Promise<{ tiles: RawTile[]; missing: string[] }> {
+    const jobs: { tx: number; ty: number }[] = [];
+    for (let tx = range.tx0; tx <= range.tx1; tx++) {
+      for (let ty = range.ty0; ty <= range.ty1; ty++) {
+        jobs.push({ tx, ty });
+      }
+    }
+    const missing: string[] = [];
+    const tiles: RawTile[] = [];
+    for (let i = 0; i < jobs.length; i += this.concurrency) {
+      const batch = jobs.slice(i, i + this.concurrency);
+      const results = await Promise.all(batch.map((j) => this.fetchDetailTile(range.z, j.tx, j.ty)));
+      results.forEach((t, k) => {
+        if (t) tiles.push(t);
+        else missing.push(tileKey(range.z, wrapTx(batch[k].tx, range.n), batch[k].ty));
+      });
+    }
+    return { tiles, missing };
+  }
+
+  /** Synchronous cache lookup for the full-detail range. */
+  detailTilesForRange(range: TileRange): RawTile[] {
+    const out: RawTile[] = [];
+    for (let tx = range.tx0; tx <= range.tx1; tx++) {
+      for (let ty = range.ty0; ty <= range.ty1; ty++) {
+        const hit = this.detailCache.get(tileKey(range.z, wrapTx(tx, range.n), ty));
+        if (hit) out.push(hit);
+      }
+    }
+    return out;
+  }
+
   clearFailures() {
     this.failures.clear();
+    this.detailFailures.clear();
   }
 
   /** Drop one cached payload (decode-error recovery: refetch on retry). */
   invalidate(key: string) {
     this.cache.delete(key);
     this.failures.delete(key);
+    this.detailCache.delete(key);
+    this.detailFailures.delete(key);
   }
 }

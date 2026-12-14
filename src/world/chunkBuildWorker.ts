@@ -20,6 +20,8 @@ export interface BuildCellJob {
   cellY: number;
   frame: { anchorLng: number; anchorLat: number; epoch: number };
   tiles: RawTile[];
+  /** Full-detail building/land tiles (best effort; may be empty). */
+  detailTiles: RawTile[];
   demTiles: DemTilePixels[];
   demZoom: number;
   treeDensity: number;
@@ -61,6 +63,7 @@ function collectTransferables(geometry: ChunkGeometry): Transferable[] {
   };
   pushArrays(geometry.ground);
   for (const b of geometry.buckets) pushArrays(b.arrays);
+  for (const s of geometry.surfaces) pushArrays(s.arrays);
   for (const f of geometry.facades) pushArrays(f.arrays);
   if (geometry.roofProps) pushArrays(geometry.roofProps);
   for (const inst of geometry.instanced) out.push(inst.matrices.buffer as ArrayBuffer);
@@ -84,7 +87,7 @@ self.onmessage = (e: MessageEvent<WorkerMessage>) => {
   let cellData: ChunkData;
   try {
     const frame = new GeoFrame(job.frame.anchorLng, job.frame.anchorLat, job.frame.epoch);
-    cellData = assembleCell(frame, job.cellX, job.cellY, job.tiles);
+    cellData = assembleCell(frame, job.cellX, job.cellY, job.tiles, job.detailTiles);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     (self as unknown as Worker).postMessage({ type: 'error', id: job.id, cellKey: job.cellKey, kind: 'decode', message } satisfies BuildCellError);

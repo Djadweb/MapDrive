@@ -2,10 +2,10 @@ import * as THREE from 'three';
 import { OsmStore, CELL_SIZE, type ChunkData } from '../map-data/osm';
 import { cellTileRange } from '../map-data/cellAssembly';
 import { TileService, tileKey as tileCacheKey, wrapTx } from '../map-data/tileService';
-import { buildChunkFromGeometry, facadeVariantCount } from './chunkBuilder';
+import { buildChunkFromGeometry, facadeVariantCount, setWorldNight } from './chunkBuilder';
 import { ChunkBuilderClient } from './chunkBuilderClient';
 import type { BuildCellResult } from './chunkBuildWorker';
-import { getGrassTexture } from './textures';
+import { getGrassTexture, getSkyTexture } from './textures';
 import { PhotoWorld } from './PhotoWorld';
 import { ElevationSampler } from './elevation';
 import { TrafficManager } from './Traffic';
@@ -111,6 +111,9 @@ export class WorldRenderer {
   private quality: QualitySettings;
   private bigGround: THREE.Mesh;
   private bigGroundTex: THREE.Texture;
+  private sky: THREE.Mesh;
+  private skyMat: THREE.MeshBasicMaterial;
+  private lastNightApplied = -1;
 
   constructor(
     private container: HTMLElement,
@@ -192,7 +195,21 @@ export class WorldRenderer {
     this.bigGround.receiveShadow = true;
     this.scene.add(this.bigGround);
 
-    this.applyPixelRatio();
+    // Sky dome with painted clouds. Tinted by time of day; follows the camera
+    // so it behaves like an infinite sky.
+    this.skyMat = new THREE.MeshBasicMaterial({
+      map: getSkyTexture(),
+      side: THREE.BackSide,
+      fog: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.sky = new THREE.Mesh(new THREE.SphereGeometry(2400, 32, 16), this.skyMat);
+    this.sky.renderOrder = -10;
+    this.sky.frustumCulled = false;
+    this.scene.add(this.sky);
+
+        this.applyPixelRatio();
     this.resize();
   }
 
@@ -422,7 +439,7 @@ export class WorldRenderer {
     this.gameFog.far = WorldRenderer.fogFarFor(q);
     this.tileService.setLimits(q.tileCacheMiB, q.fetchConcurrency);
     this.elevation.setCacheMiB(q.demCacheMiB);
-    this.applyPixelRatio();
+        this.applyPixelRatio();
     this.renderer.shadowMap.enabled = q.shadows;
     this.sun.castShadow = q.shadows;
     if (this.sun.shadow.map) {
@@ -517,7 +534,11 @@ export class WorldRenderer {
     cs.state = 'fetching';
     this.updatePins();
     const range = cellTileRange(this.frame, cs.cx, cs.cy);
-    const { missing } = await this.tileService.ensureRange(range);
+    const [baseFetch] = await Promise.all([
+      this.tileService.ensureRange(range),
+      this.tileService.ensureDetailRange(range),
+    ]);
+    const { missing } = baseFetch;
     if (!alive()) return;
     if (missing.length) {
       this.failCell(cs, 'tile-data');
@@ -555,6 +576,7 @@ export class WorldRenderer {
       cellY: cs.cy,
       frame: { anchorLng: this.frame.anchorLng, anchorLat: this.frame.anchorLat, epoch },
       tiles: this.tileService.tilesForRange(range),
+      detailTiles: this.tileService.detailTilesForRange(range),
       demTiles: snap.tiles,
       demZoom: this.elevation.zoom,
       treeDensity: this.quality.treeDensity,
@@ -721,9 +743,18 @@ ls and reschedule (Retry button + online event). */
 
     const dayF = THREE.MathUtils.smoothstep(up, -0.03, 0.22);
     this.nightFactor = 1 - dayF;
-    this.sun.intensity = 0.32 + 2.3 * dayF;
-    this.sun.color.setHSL(0.09, 0.25 * (1 - dayF) + 0.06, 0.82 - 0.12 * (1 - dayF));
-    this.hemi.intensity = 0.42 + 0.33 * dayF;
+    if (Math.abs(this.nightFactor - this.lastNightApplied) > 0.01) {
+      this.lastNightApplied = this.nightFactor;
+      setWorldNight(this.nightFactor);
+    }
+    // Game sun: keep the real azimuth, but lift the winter sun to a pleasant
+    // 30-45° during the day so streets are lit instead of permanently shaded.
+    const gameUp = dayF > 0.05 ? Math.max(up, 0.55 + 0.25 * dayF) : up;
+    this.sun.intensity = 0.18 + 2.7 * dayF;
+    this.sun.color.setHSL(0.09, 0.22 * (1 - dayF) + 0.05, 0.86 - 0.1 * (1 - dayF));
+    this.hemi.intensity = 0.42 + 1.05 * dayF;
+    this.hemi.color.setHSL(0.58, 0.35, 0.62 + 0.1 * dayF);
+    this.hemi.groundColor.setHSL(0.09, 0.06, 0.28 + 0.18 * dayF);
 
     this.bgColor.lerpColors(this.nightSkyColor, this.daySkyColor, dayF);
     const duskF = Math.max(0, 1 - Math.abs(up) / 0.16) * (1 - Math.abs(dayF - 0.5) * 1.2);
@@ -731,7 +762,17 @@ ls and reschedule (Retry button + online event). */
     this.gameFog.color.copy(this.bgColor);
     this.photoFog.color.copy(this.bgColor);
 
-    this.sunVec.set(east, Math.max(up, 0.12), -north).normalize();
+    this.sky.position.copy(carLocal);
+    this.sky.rotation.y = (performance.now() / 1000) * 0.0022;
+    const tint = new THREE.Color(
+      0.24 + 0.76 * dayF,
+      0.28 + 0.72 * dayF,
+      0.42 + 0.58 * dayF,
+    );
+    if (duskF > 0) tint.lerp(new THREE.Color(1.0, 0.8, 0.66), Math.min(0.55, duskF * 0.55));
+    this.skyMat.color.copy(tint);
+
+    this.sunVec.set(east, Math.max(gameUp, 0.12), -north).normalize();
     this.sun.position.copy(carLocal).addScaledVector(this.sunVec, 150);
     this.sun.target.position.copy(carLocal);
     // Belt-and-braces: catch the shadow camera helper if the renderer adds
@@ -913,3 +954,4 @@ ls and reschedule (Retry button + online event). */
 }
 
 export { CELL_SIZE };
+

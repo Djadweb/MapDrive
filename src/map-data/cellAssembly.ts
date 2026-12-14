@@ -15,9 +15,11 @@ import {
   OsmStore,
   type BuildingData,
   type ChunkData,
+  type GroundPoly,
   type PlaceLabel,
   type PointFeature,
   type RoadData,
+  type SurfaceKind,
 } from './osm';
 import type { RawTile, TileRange } from './tileService';
 
@@ -89,6 +91,63 @@ function pointInRing(x: number, y: number, ring: GroundPoint[]): boolean {
   return inside;
 }
 
+function ringArea(ring: GroundPoint[]): number {
+  let a = 0;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    a += ring[j].x * ring[i].y - ring[i].x * ring[j].y;
+  }
+  return Math.abs(a) / 2;
+}
+
+function ringCentroid(ring: GroundPoint[]): { x: number; y: number } {
+  let x = 0, y = 0;
+  for (const p of ring) { x += p.x; y += p.y; }
+  return { x: x / ring.length, y: y / ring.length };
+}
+
+/** Shortbread / OpenMapTiles landuse class -> surface class we can draw. */
+const LANDUSE_KIND: Record<string, SurfaceKind> = {
+  grass: 'grass',
+  meadow: 'grass',
+  garden: 'park',
+  park: 'park',
+  cemetery: 'grass',
+  forest: 'wood',
+  wood: 'wood',
+  farmland: 'farmland',
+  orchard: 'farmland',
+  allotments: 'farmland',
+  pitch: 'grass',
+  track: 'railway',
+  playground: 'pavement',
+  school: 'pavement',
+  university: 'pavement',
+  college: 'pavement',
+  kindergarten: 'pavement',
+  hospital: 'pavement',
+  library: 'pavement',
+  commercial: 'pavement',
+  retail: 'pavement',
+  residential: 'pavement',
+  industrial: 'pavement',
+  railway: 'railway',
+  parking: 'parking',
+  construction: 'pavement',
+  brownfield: 'sand',
+  greenfield: 'grass',
+  sand: 'sand',
+  rock: 'rock',
+  beach: 'sand',
+  water: 'water',
+  stadium: 'grass',
+  sports_centre: 'grass',
+  prison: 'pavement',
+};
+
+function surfaceKind(raw: string): SurfaceKind | null {
+  return LANDUSE_KIND[raw.toLowerCase()] ?? null;
+}
+
 /** Shrink a building polygon toward its centroid until it clears all roads. */
 export function shrinkAwayFromRoads(b: BuildingData, roads: RoadData[]): BuildingData {
   let poly = b.polygon;
@@ -149,6 +208,7 @@ export function assembleCell(
   cx: number,
   cy: number,
   tiles: RawTile[],
+  detailTiles: RawTile[] = [],
 ): ChunkData {
   const x0 = cx * CELL_SIZE - FETCH_MARGIN;
   const x1 = (cx + 1) * CELL_SIZE + FETCH_MARGIN;
@@ -161,7 +221,24 @@ export function assembleCell(
   const points: PointFeature[] = [];
   const places: PlaceLabel[] = [];
   const parkPolys: GroundPoint[][] = [];
+  const surfaces: GroundPoly[] = [];
+  /** Every OMT footprint with a real height, used as height hints for the
+   *  full-detail (Shortbread) footprints that carry no height tag. */
+  const heightHints: { x: number; y: number; h: number; ring: GroundPoint[] }[] = [];
+  let detailBuildings: BuildingData[] | null = null;
+  let detailSurfaces: GroundPoly[] = [];
 
+  const ownedHere = (w: GroundPoint): boolean => {
+    const c = OsmStore.cellOf(w);
+    return c.cx === cx && c.cy === cy;
+  };
+  const pushSurface = (list: GroundPoly[], id: number, kind: SurfaceKind | null, ring: GroundPoint[]) => {
+    if (!kind || ring.length < 3) return;
+    if (ringArea(ring) < 10) return;
+    const c = ringCentroid(ring);
+    if (!ownedHere(c)) return;
+    list.push({ id, kind, ring });
+  };
   for (const raw of tiles) {
     if (!raw.bytes.length) continue;
     const tile = decodeMvt(raw.bytes);
@@ -192,7 +269,7 @@ export function assembleCell(
             name: String(f.props.name ?? ''),
             roadClass: cls,
             widthM,
-            lanes: 2,
+            lanes: clamp(Math.max(2, Math.round(widthM / 3.2)), 2, 8),
             oneway: f.props.oneway === 1 || f.props.oneway === '1' || f.props.oneway === true,
             bridge: bridgeFlag,
             nodeIds: [],
@@ -216,13 +293,6 @@ export function assembleCell(
         if (pts.length < 3) continue;
         const cxx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
         const cyy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
-        const ccell = OsmStore.cellOf({ x: cxx, y: cyy });
-        if (ccell.cx !== cx || ccell.cy !== cy) continue;
-        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-        for (const p of pts) {
-          minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
-          minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
-        }
         const rh = parseFloat(String(f.props.render_height ?? ''));
         const lv = parseInt(String(f.props['building:levels'] ?? ''), 10);
         const heightM = Number.isFinite(rh) && rh > 0
@@ -230,12 +300,22 @@ export function assembleCell(
           : Number.isFinite(lv) && lv > 0
             ? clamp(lv * 3.1, 3, MAX_BUILDING_HEIGHT_M)
             : parseHeight({ building: String(f.props.building ?? f.props.class ?? '') });
+        heightHints.push({ x: cxx, y: cyy, h: heightM, ring: pts });
+        const ccell = OsmStore.cellOf({ x: cxx, y: cyy });
+        if (ccell.cx !== cx || ccell.cy !== cy) continue;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const p of pts) {
+          minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+          minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+        }
+        const colour = typeof f.props.colour === 'string' ? f.props.colour : null;
         buildings.push({
           id: f.id,
           kind: String(f.props.building ?? f.props.class ?? '').toLowerCase(),
           heightM,
           polygon: pts,
           minX, maxX, minY, maxY,
+          colour,
         });
       }
     }
@@ -291,16 +371,159 @@ export function assembleCell(
         }
       }
     }
+
+    // Landuse / water fallbacks (used when the full-detail tiles are missing).
+    const lu = tile.layers.get('landuse');
+    if (lu) {
+      const conv = convFor('landuse');
+      for (const f of lu) {
+        if (f.type !== 3) continue;
+        const kind = surfaceKind(String(f.props.class ?? ''));
+        for (const poly of f.parts) pushSurface(surfaces, f.id, kind, poly.map(([lx, ly]) => conv(lx, ly)));
+      }
+    }
+    const wl = tile.layers.get('water');
+    if (wl) {
+      const conv = convFor('water');
+      for (const f of wl) {
+        if (f.type !== 3) continue;
+        const cls = String(f.props.class ?? '');
+        if (cls === 'swimming_pool') continue;
+        for (const poly of f.parts) pushSurface(surfaces, f.id, 'water', poly.map(([lx, ly]) => conv(lx, ly)));
+      }
+    }
+  }
+
+  // Full-detail tiles: complete building footprints + rich land surfaces. They
+  // carry no heights, so each footprint borrows the height of the OpenMapTiles
+  // building that covers it (else the nearest one, else a footprint-size
+  // default scaled by the surrounding settlement).
+  if (detailTiles.length) {
+    const nearHints = (x: number, y: number): number | null => {
+      let best: number | null = null;
+      let bestD = Infinity;
+      for (const h of heightHints) {
+        if (x < h.x - 90 || x > h.x + 90 || y < h.y - 90 || y > h.y + 90) continue;
+        const d = Math.hypot(x - h.x, y - h.y);
+        if (d < bestD) { bestD = d; best = h.h; }
+      }
+      return best;
+    };
+    const exactHint = (x: number, y: number): number | null => {
+      for (const h of heightHints) {
+        if (x < h.x - 80 || x > h.x + 80 || y < h.y - 80 || y > h.y + 80) continue;
+        if (pointInRing(x, y, h.ring)) return h.h;
+      }
+      return null;
+    };
+    const placeWeight = (x: number, y: number): number => {
+      let w = 0.35;
+      for (const p of places) {
+        if (p.kind !== 'place') continue;
+        const cls = p.cls.toLowerCase();
+        const base = cls === 'city' ? 1 : cls === 'town' || cls === 'borough' ? 0.85
+          : cls === 'suburb' || cls === 'quarter' || cls === 'neighbourhood' ? 0.7
+            : cls === 'village' ? 0.55 : cls === 'hamlet' ? 0.4 : 0.3;
+        const d = Math.hypot(x - p.world.x, y - p.world.y);
+        const v = base * Math.exp(-(d * d) / (2 * 900 * 900));
+        if (v > w) w = v;
+      }
+      return w;
+    };
+
+    const detail: BuildingData[] = [];
+    const surf: GroundPoly[] = [];
+    for (const raw of detailTiles) {
+      if (!raw.bytes.length) continue;
+      const tile = decodeMvt(raw.bytes);
+      const convFor = (layerName: string) => (lx: number, ly: number): GroundPoint => {
+        const extent = tile.layerExtents.get(layerName) ?? tile.extent;
+        const lng = ((raw.tx + lx / extent) / tileN(raw.z)) * 360 - 180;
+        const latRad = Math.atan(Math.sinh(Math.PI * (1 - 2 * ((raw.ty + ly / extent) / tileN(raw.z)))));
+        return frame.groundFromLngLat(lng, (latRad * 180) / Math.PI);
+      };
+
+      const bl = tile.layers.get('buildings');
+      if (bl) {
+        const conv = convFor('buildings');
+        for (const f of bl) {
+          for (const part of f.parts) {
+            if (part.length < 3) continue;
+            let pts = part.map(([lx, ly]) => conv(lx, ly));
+            if (pts.length > 1 && pts[0].x === pts[pts.length - 1].x && pts[0].y === pts[pts.length - 1].y) {
+              pts = pts.slice(0, -1);
+            }
+            if (pts.length < 3) continue;
+            const area = ringArea(pts);
+            if (area < 12) continue; // sheds/garages: noise at street level
+            const c = ringCentroid(pts);
+            if (!ownedHere(c)) continue;
+            const hint = exactHint(c.x, c.y) ?? nearHints(c.x, c.y);
+            const w = placeWeight(c.x, c.y);
+            const base = 4.2 + w * 9.5;
+            const sizeFactor = 0.72 + Math.min(1.35, Math.sqrt(area) / 26);
+            let heightM = hint ?? clamp(base * sizeFactor, 3, 42);
+            if (hint === null && area > 1600) heightM = Math.max(heightM, 9 + w * 12);
+            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+            for (const p of pts) {
+              minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+              minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+            }
+            detail.push({
+              id: Math.round(c.x * 10) * 1000003 + Math.round(c.y * 10),
+              kind: 'detail',
+              heightM: clamp(heightM, 3, MAX_BUILDING_HEIGHT_M),
+              polygon: pts,
+              minX, maxX, minY, maxY,
+              colour: null,
+            });
+            if (detail.length >= 900) break;
+          }
+          if (detail.length >= 900) break;
+        }
+      }
+
+      const addLayer = (name: string, kindOf: (props: Record<string, unknown>) => SurfaceKind | null) => {
+        const layer = tile.layers.get(name);
+        if (!layer) return;
+        const conv = convFor(name);
+        for (const f of layer) {
+          if (f.type !== 3) continue;
+          const kind = kindOf(f.props);
+          if (!kind) continue;
+          for (const poly of f.parts) pushSurface(surf, f.id, kind, poly.map(([lx, ly]) => conv(lx, ly)));
+        }
+      };
+      addLayer('land', (p) => surfaceKind(String(p.kind ?? '')));
+      addLayer('sites', (p) => surfaceKind(String(p.kind ?? '')));
+      addLayer('water_polygons', () => 'water');
+      addLayer('street_polygons', () => 'pavement');
+      // Buildings drawn from the full-detail layer; OMT footprints only fall
+      // back when a detail tile failed to arrive.
+      detailBuildings = detail;
+      detailSurfaces = surf;
+    }
   }
 
   // Shrink mapped buildings away from roads ONCE at assembly (A4) and sample
   // road polylines once for index + renderer (A3).
-  const shrunk = buildings.map((b) => shrinkAwayFromRoads(b, roads));
+  const shrunk = (detailBuildings ?? buildings).map((b) => shrinkAwayFromRoads(b, roads));
   for (const r of roads) {
     r.sampledPts = sampleRoadPoints(r.pts);
   }
 
-  return { cellX: cx, cellY: cy, roads, buildings: shrunk, infill: [], parkPolys, points, places, frameEpoch: frame.epoch };
+  return {
+    cellX: cx,
+    cellY: cy,
+    roads,
+    buildings: shrunk,
+    infill: [],
+    parkPolys,
+    points,
+    places,
+    surfaces: detailBuildings ? detailSurfaces : surfaces,
+    frameEpoch: frame.epoch,
+  };
 }
 
 function tileN(z: number): number {

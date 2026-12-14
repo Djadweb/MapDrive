@@ -5,7 +5,7 @@
 
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import type { BuildingData, ChunkData } from '../map-data/osm';
+import type { BuildingData, ChunkData, SurfaceKind } from '../map-data/osm';
 import { CELL_SIZE } from '../map-data/osm';
 import type { GroundPoint } from '../geo';
 import { hash01 } from './hash';
@@ -32,11 +32,19 @@ export interface GeoArrays {
 }
 
 export interface ChunkGeometry {
-  ground: GeoArrays & { centreX: number; centreZ: number };
-  buckets: { name: 'road' | 'marking' | 'walk' | 'curb' | 'roof'; arrays: GeoArrays }[];
+  ground: GeoArrays & { centreX: number; centreZ: number; paved?: boolean };
+  buckets: { name: 'road' | 'marking' | 'walk' | 'curb' | 'roof' | 'storefront' | 'lot'; arrays: GeoArrays }[];
+  /** Landcover / water / plaza surfaces, one merged mesh per kind. */
+  surfaces: { kind: SurfaceKind; arrays: GeoArrays }[];
   facades: { variant: number; arrays: GeoArrays }[];
   roofProps: GeoArrays | null;
-  instanced: { kind: 'tree' | 'lamp' | 'signal'; matrices: Float32Array; count: number }[];
+  instanced: {
+    kind: 'tree' | 'lamp' | 'signal' | 'parked';
+    matrices: Float32Array;
+    count: number;
+    /** Per-instance RGB tint (trees, parked cars). */
+    colors?: Float32Array;
+  }[];
 }
 
 // ---------------------------------------------------------------- geometry accumulator
@@ -71,6 +79,24 @@ class Acc {
   quad(a: V3, b: V3, c: V3, d: V3, uvs: [[number, number], [number, number], [number, number], [number, number]], color?: [number, number, number], roadId?: number) {
     this.tri(a, b, c, [uvs[0], uvs[1], uvs[2]], color, roadId);
     this.tri(a, c, d, [uvs[0], uvs[2], uvs[3]], color, roadId);
+  }
+
+  /** Flat (upward-facing) triangle with world-locked UVs; ignores winding. */
+  triUp(a: V3, b: V3, c: V3, color?: [number, number, number]) {
+    for (const p of [a, b, c]) {
+      this.pos.push(p.x, p.y, p.z);
+      this.norm.push(0, 1, 0);
+      this.uv.push(p.x / 4, -p.z / 4);
+      if (color) this.col.push(color[0], color[1], color[2]);
+      this.rid.push(-1);
+    }
+    this.idx.push(this.vtx, this.vtx + 1, this.vtx + 2);
+    this.vtx += 3;
+  }
+
+  quadUp(a: V3, b: V3, c: V3, d: V3, color?: [number, number, number]) {
+    this.triUp(a, b, c, color);
+    this.triUp(a, c, d, color);
   }
 
   build(hasColor = false): THREE.BufferGeometry {
@@ -155,6 +181,29 @@ export function roadSegmentOwnedByCell(
   return Math.floor(wx / CELL_SIZE) === cellX && Math.floor(wy / CELL_SIZE) === cellY;
 }
 
+/** OSM building:colour (hex or CSS name) -> vertex tint multiplier. */
+function colourTint(raw: string | null | undefined): [number, number, number] | null {
+  if (!raw) return null;
+  const text = raw.trim();
+  if (!text || text.length > 24) return null;
+  try {
+    const c = new THREE.Color();
+    c.setStyle(text);
+    if (!Number.isFinite(c.r)) return null;
+    return [
+      clamp01(c.r * 1.35),
+      clamp01(c.g * 1.35),
+      clamp01(c.b * 1.35),
+    ];
+  } catch {
+    return null;
+  }
+}
+
+function clamp01(v: number): number {
+  return Math.max(0.22, Math.min(1, v));
+}
+
 // ---------------------------------------------------------------- chunk geometry
 export function buildChunkGeometry(
   data: ChunkData,
@@ -199,9 +248,166 @@ export function buildChunkGeometry(
       uv: Float32Array.from(uvAttr.array as Float32Array),
       col: null,
       idx: Uint32Array.from(geo.getIndex()?.array as Uint32Array),
+      paved: data.buildings.length >= 25,
       centreX: centre.x,
       centreZ: centre.z,
     };
+  }
+
+  // ---- landcover / water / plaza surfaces (drawn over the base terrain)
+  const surfaceAccs = new Map<SurfaceKind, Acc>();
+  const urbanCell = data.buildings.length >= 25;
+  for (const s of data.surfaces ?? []) {
+    if (s.ring.length < 3) continue;
+    const kind = s.kind;
+    // Skip postage-stamp lawns in dense blocks: a 30 m garden in the middle of
+    // a built-up street reads as a glitch, not a park.
+    if ((kind === 'park' || kind === 'grass' || kind === 'wood' || kind === 'farmland') && s.ring.length > 2) {
+      let a = 0;
+      for (let i = 0, j = s.ring.length - 1; i < s.ring.length; j = i++) {
+        a += s.ring[j].x * s.ring[i].y - s.ring[i].x * s.ring[j].y;
+      }
+      const area = Math.abs(a) / 2;
+      if (area < (urbanCell ? 8000 : 120)) continue;
+    }
+    const yOff = kind === 'water' ? -0.55 : (kind === 'park' || kind === 'wood' || kind === 'farmland') ? 0.03 : 0.012;
+    const pts = s.ring.map((p) => L(p, yOff));
+    const acc = (() => {
+      let a = surfaceAccs.get(kind);
+      if (!a) { a = new Acc(); surfaceAccs.set(kind, a); }
+      return a;
+    })();
+    const contour = pts.map((p) => new THREE.Vector2(p.x, p.z));
+    let faces: number[][] = [];
+    try { faces = THREE.ShapeUtils.triangulateShape(contour, []); } catch { faces = []; }
+    if (!faces.length) continue;
+    const tint = kind === 'water' ? 1 : 0.9 + hash01(s.id * 1.7) * 0.16;
+    const col: [number, number, number] = [tint, tint, tint];
+    const reversed = THREE.ShapeUtils.area(contour) < 0;
+    for (const face of faces) {
+      const tri = face.map((vi) => pts[vi]) as [V3, V3, V3];
+      if (reversed) {
+        acc.triUp(tri[0], tri[2], tri[1], col);
+      } else {
+        acc.triUp(tri[0], tri[1], tri[2], col);
+      }
+    }
+  }
+
+  // ---- urban ground fill: pavement around buildings so city blocks are not grass
+  const lotAcc = new Acc();
+  {
+    const step = 4;
+    const n = Math.ceil(CELL_SIZE / step);
+    const x0 = data.cellX * CELL_SIZE;
+    const y0 = data.cellY * CELL_SIZE;
+    const paved = new Uint8Array(n * n);
+    const blocked = new Uint8Array(n * n); // park/water: never pave
+    const roadMask = new Uint8Array(n * n); // asphalt/sidewalk corridor
+    const idx = (ix: number, iy: number) => iy * n + ix;
+    // building footprints + 8 m of surrounding yard
+    for (const b of data.buildings) {
+      const pad = 12;
+      const bx0 = Math.max(0, Math.floor((b.minX - pad - x0) / step));
+      const bx1 = Math.min(n - 1, Math.floor((b.maxX + pad - x0) / step));
+      const by0 = Math.max(0, Math.floor((b.minY - pad - y0) / step));
+      const by1 = Math.min(n - 1, Math.floor((b.maxY + pad - y0) / step));
+      for (let iy = by0; iy <= by1; iy++) {
+        for (let ix = bx0; ix <= bx1; ix++) {
+          const px = x0 + (ix + 0.5) * step;
+          const py = y0 + (iy + 0.5) * step;
+          if (pointInPoly(px, py, b.polygon)) { paved[idx(ix, iy)] = 1; continue; }
+          // within pad of any edge?
+          let near = false;
+          for (let k = 0, j = b.polygon.length - 1; k < b.polygon.length; j = k++) {
+            if (distPtSeg2(px, py, b.polygon[j].x, b.polygon[j].y, b.polygon[k].x, b.polygon[k].y) <= pad) { near = true; break; }
+          }
+          if (near) paved[idx(ix, iy)] = 1;
+        }
+      }
+    }
+    // never pave parks / woods / water / farmland / sand
+    for (const s of data.surfaces ?? []) {
+      if (!(s.kind === 'park' || s.kind === 'wood' || s.kind === 'water' || s.kind === 'farmland' || s.kind === 'sand')) continue;
+      if (s.ring.length < 3) continue;
+      // In a dense block, water and big woods stay; small gardens are paved
+      // over (they read as random green squares between buildings).
+      if (urbanCell && s.kind !== 'water' && s.kind !== 'wood') continue;
+      if (s.kind !== 'water' && s.kind !== 'sand') {
+        let a = 0;
+        for (let i = 0, j = s.ring.length - 1; i < s.ring.length; j = i++) {
+          a += s.ring[j].x * s.ring[i].y - s.ring[i].x * s.ring[j].y;
+        }
+        const area = Math.abs(a) / 2;
+        if (area < (urbanCell ? 20000 : 120)) continue;
+      }
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const p of s.ring) {
+        minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+        minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+      }
+      const bx0 = Math.max(0, Math.floor((minX - x0) / step));
+      const bx1 = Math.min(n - 1, Math.floor((maxX - x0) / step));
+      const by0 = Math.max(0, Math.floor((minY - y0) / step));
+      const by1 = Math.min(n - 1, Math.floor((maxY - y0) / step));
+      for (let iy = by0; iy <= by1; iy++) {
+        for (let ix = bx0; ix <= bx1; ix++) {
+          const px = x0 + (ix + 0.5) * step;
+          const py = y0 + (iy + 0.5) * step;
+          if (pointInPoly(px, py, s.ring)) blocked[idx(ix, iy)] = 1;
+        }
+      }
+    }
+    // road corridor stays asphalt/sidewalk: clear a band along each road
+    for (const road of data.roads) {
+      const samples = (road.sampledPts ?? road.pts).map((p) => L(p));
+      const clearR = road.widthM / 2 + 2.2;
+      for (let i = 0; i < samples.length - 1; i++) {
+        const a = samples[i], b = samples[i + 1];
+        const pad = clearR;
+        const bx0 = Math.max(0, Math.floor((Math.min(a.x, b.x) - pad - x0) / step));
+        const bx1 = Math.min(n - 1, Math.floor((Math.max(a.x, b.x) + pad - x0) / step));
+        const by0 = Math.max(0, Math.floor((Math.min(a.z, b.z) - pad - y0) / step));
+        const by1 = Math.min(n - 1, Math.floor((Math.max(a.z, b.z) + pad - y0) / step));
+        for (let iy = by0; iy <= by1; iy++) {
+          for (let ix = bx0; ix <= bx1; ix++) {
+            const px = x0 + (ix + 0.5) * step;
+            const pz = y0 + (iy + 0.5) * step;
+            if (distPtSeg2(px, pz, a.x, a.z, b.x, b.z) < clearR) { paved[idx(ix, iy)] = 0; roadMask[idx(ix, iy)] = 1; }
+          }
+        }
+      }
+    }
+    for (let i = 0; i < paved.length; i++) if (blocked[i]) paved[i] = 0;
+    // Dense city block: pave everything not park/water/road, so block interiors
+    // read as courtyards and paving instead of meadow.
+    if (data.buildings.length >= 10) {
+      for (let i = 0; i < paved.length; i++) {
+        if (!blocked[i] && !roadMask[i]) paved[i] = 1;
+      }
+    }
+    // greedy horizontal runs -> quads
+    for (let iy = 0; iy < n; iy++) {
+      let ix = 0;
+      while (ix < n) {
+        if (!paved[idx(ix, iy)]) { ix++; continue; }
+        let end = ix;
+        while (end + 1 < n && paved[idx(end + 1, iy)]) end++;
+        // Keep runs short (<= 20 m): the terrain mesh is sampled every 10 m, so
+        // a long flat quad would dip under the ground on a slope and vanish.
+        const maxCells = 5;
+        for (let s = ix; s <= end; s += maxCells) {
+          const e = Math.min(end, s + maxCells - 1);
+          const xa = x0 + s * step, xb = x0 + (e + 1) * step;
+          const ya = y0 + iy * step, yb = y0 + (iy + 1) * step;
+          const w0 = { x: xa, y: ya }, w1 = { x: xb, y: ya }, w2 = { x: xb, y: yb }, w3 = { x: xa, y: yb };
+          const tint = 0.9 + hash01(Math.round(xa * 3.1 + ya * 7.7)) * 0.12;
+          const col: [number, number, number] = [tint, tint * 0.995, tint * 0.985];
+          lotAcc.quadUp(L(w0, 0.05), L(w3, 0.05), L(w2, 0.05), L(w1, 0.05), col);
+        }
+        ix = end + 1;
+      }
+    }
   }
 
   // ---- roads
@@ -306,20 +512,35 @@ export function buildChunkGeometry(
     // edge lines
     strip(markAcc, 0.035, -half + 0.18, 0.12, 6);
     strip(markAcc, 0.035, half - 0.3, 0.12, 6);
-    // centre dashes (skip near junctions)
-    for (let i = 0; i < samples.length - 1; i++) {
-      if (!ownedSegments[i]) continue;
-      const segLen = cum[i + 1] - cum[i];
-      if (segLen === 0) continue;
-      const dashStart = Math.floor(cum[i] / 6) * 6;
-      if (cum[i] < dashStart + 3 && cum[i + 1] > dashStart && !nearJunction(samples[i])) {
-        const f0 = frameAt(samples, i);
-        const f1 = frameAt(samples, i + 1);
-        const a = new THREE.Vector3(f0.p.x - f0.nx * 0.075, f0.p.y + 0.04, f0.p.z - f0.nz * 0.075);
-        const b = new THREE.Vector3(f0.p.x + f0.nx * 0.075, f0.p.y + 0.04, f0.p.z + f0.nz * 0.075);
-        const c = new THREE.Vector3(f1.p.x + f1.nx * 0.075, f1.p.y + 0.04, f1.p.z + f1.nz * 0.075);
-        const d = new THREE.Vector3(f1.p.x - f1.nx * 0.075, f1.p.y + 0.04, f1.p.z - f1.nz * 0.075);
-        markAcc.quad(a, b, c, d, [[0, 0], [1, 0], [1, 1], [0, 1]]);
+    // Lane paint: centre line (two-way) + one dashed divider per internal lane.
+    const lanes = Math.max(1, Math.min(8, road.lanes || 2));
+    const dividers: number[] = [];
+    if (!road.oneway && lanes >= 2) dividers.push(0);
+    if (lanes >= 3) {
+      for (let li = 1; li < lanes; li++) {
+        const off = -half + (road.widthM * li) / lanes;
+        if (Math.abs(off) < 0.35) continue; // centre already drawn
+        dividers.push(off);
+      }
+    }
+    {
+      for (const off of dividers) {
+        const w = Math.abs(off) < 0.01 ? 0.075 : 0.06;
+        for (let i = 0; i < samples.length - 1; i++) {
+          if (!ownedSegments[i]) continue;
+          const segLen = cum[i + 1] - cum[i];
+          if (segLen === 0) continue;
+          const dashStart = Math.floor(cum[i] / 8) * 8;
+          if (cum[i] < dashStart + 4 && cum[i + 1] > dashStart && !nearJunction(samples[i])) {
+            const f0 = frameAt(samples, i);
+            const f1 = frameAt(samples, i + 1);
+            const a = new THREE.Vector3(f0.p.x + f0.nx * (off - w), f0.p.y + 0.04, f0.p.z + f0.nz * (off - w));
+            const b = new THREE.Vector3(f0.p.x + f0.nx * (off + w), f0.p.y + 0.04, f0.p.z + f0.nz * (off + w));
+            const c = new THREE.Vector3(f1.p.x + f1.nx * (off + w), f1.p.y + 0.04, f1.p.z + f1.nz * (off + w));
+            const d = new THREE.Vector3(f1.p.x + f1.nx * (off - w), f1.p.y + 0.04, f1.p.z + f1.nz * (off - w));
+            markAcc.quad(a, b, c, d, [[0, 0], [1, 0], [1, 1], [0, 1]]);
+          }
+        }
       }
     }
     // sidewalks + curbs (not on highways)
@@ -355,8 +576,45 @@ export function buildChunkGeometry(
     }
   }
 
-  const pushBucket = (name: 'road' | 'marking' | 'walk' | 'curb' | 'roof', acc: Acc) => {
-    if (!acc.empty) buckets.push({ name, arrays: acc.toArrays() });
+  // ---- zebra crossings on each approach to an owned junction
+  for (const { road, samples } of roadCurves) {
+    if (road.roadClass === 'motorway' || road.roadClass === 'trunk') continue;
+    for (const endIdx of [0, samples.length - 1]) {
+      const segIdx = endIdx === 0 ? 0 : samples.length - 2;
+      if (segIdx < 0 || !roadSegmentOwnedByCell(data.cellX, data.cellY, anchor, samples[segIdx], samples[segIdx + 1] ?? samples[segIdx])) continue;
+      const end = samples[endIdx];
+      for (const j of junctionPts) {
+        if (Math.hypot(end.x - j.p.x, end.z - j.p.z) > 3.5) continue;
+        const near = samples[endIdx === 0 ? Math.min(1, samples.length - 1) : Math.max(0, samples.length - 2)];
+        let dx = end.x - near.x, dz = end.z - near.z;
+        const l = Math.hypot(dx, dz);
+        if (l < 0.01) continue;
+        dx /= l; dz /= l;
+        const nx = -dz, nz = dx;
+        const half = road.widthM / 2;
+        const dist = j.radius + 1.4;
+        const cxw = j.p.x + dx * dist, czw = j.p.z + dz * dist;
+        const barW = 0.5, gap = 0.42, along = 0.85;
+        let off = -half + 0.45;
+        while (off + barW <= half - 0.45) {
+          const px = anchor.x + cxw + nx * off;
+          const py = anchor.y - (czw + nz * off);
+          const py2 = anchor.y - (czw + nz * (off + barW));
+          const y = (heightOf({ x: px, y: py }) + heightOf({ x: px, y: py2 })) / 2 + 0.045;
+          const a = new THREE.Vector3(cxw + nx * off - dx * along, y, czw + nz * off - dz * along);
+          const b = new THREE.Vector3(cxw + nx * (off + barW) - dx * along, y, czw + nz * (off + barW) - dz * along);
+          const c = new THREE.Vector3(cxw + nx * (off + barW) + dx * along, y, czw + nz * (off + barW) + dz * along);
+          const d = new THREE.Vector3(cxw + nx * off + dx * along, y, czw + nz * off + dz * along);
+          markAcc.quad(a, b, c, d, [[0, 0], [1, 0], [1, 1], [0, 1]]);
+          off += barW + gap;
+        }
+        break;
+      }
+    }
+  }
+
+  const pushBucket = (name: 'road' | 'marking' | 'walk' | 'curb' | 'roof' | 'storefront' | 'lot', acc: Acc) => {
+    if (!acc.empty) buckets.push({ name, arrays: acc.toArrays(name === 'lot' || name === 'storefront') });
   };
   pushBucket('road', roadAcc);
   pushBucket('marking', markAcc);
@@ -365,6 +623,7 @@ export function buildChunkGeometry(
 
   // ---- buildings (mapped OSM prisms, shrunk once at assembly + infill cached on the cell)
   const roofAcc = new Acc();
+  const storefrontAcc = new Acc();
   const facadeAccs = Array.from({ length: Math.max(1, facadeVariantCount) }, () => new Acc());
   const roofPropGeos: THREE.BufferGeometry[] = [];
   const allBuildings: { b: BuildingData | InfillBuilding; isInfill: boolean }[] = [
@@ -380,7 +639,8 @@ export function buildChunkGeometry(
     const acc = facadeAccs[variant];
     const tintBase = isInfill ? 1.0 + hash01(b.id * 3.7) * 0.22 : 0.82 + hash01(b.id * 3.7) * 0.3;
     const warm = isInfill ? 1.02 + hash01(b.id * 9.1) * 0.06 : 0.96 + hash01(b.id * 9.1) * 0.08;
-    const tint: [number, number, number] = [tintBase * warm, tintBase, tintBase * (2 - warm)];
+    const paletteTint: [number, number, number] = [tintBase * warm, tintBase, tintBase * (2 - warm)];
+    const tint: [number, number, number] = colourTint((b as BuildingData).colour) ?? paletteTint;
     const shade = (f: number): [number, number, number] => [tint[0] * f, tint[1] * f, tint[2] * f];
     const ring = b.polygon.map((p) => L(p));
     const centroid = new THREE.Vector3(
@@ -413,10 +673,10 @@ export function buildChunkGeometry(
         const mk = (p: V3, dy: number) => { const v = p.clone(); v.y = baseY + dy; return v; };
         const u0 = distAcc / 6;
         const u1 = (distAcc + edgeLen) / 6;
-        // ground-floor band (darker storefront level)
-        acc.quad(mkBot(a), mkBot(c), mk(c, bandH), mk(a, bandH),
+        // ground floor: glass storefront band (separate material, lit at night)
+        storefrontAcc.quad(mkBot(a), mkBot(c), mk(c, bandH), mk(a, bandH),
           [[u0, 0], [u1, 0], [u1, bandH / 6], [u0, bandH / 6]],
-          [tintC[0] * 0.55, tintC[1] * 0.55, tintC[2] * 0.55]);
+          [Math.min(1, tintC[0] * 1.05), Math.min(1, tintC[1] * 1.02), Math.min(1, tintC[2] * 0.98)]);
         // upper floors
         if (height > bandH + 0.1) {
           acc.quad(mk(a, bandH), mk(c, bandH), mk(c, height), mk(a, height),
@@ -522,65 +782,215 @@ export function buildChunkGeometry(
   });
   pushBucket('roof', roofAcc);
 
-  // ---- trees / lamps / signals (instanced)
+  // ---- street trees (OSM nodes + procedural boulevards), lamps, signals, parked cars
   const byKind = (kind: string) => data.points.filter((p) => p.kind === kind);
-  const trees = byKind('tree').filter((p) => hash01(p.id) < treeDensity);
-  const collectMatrices = (
-    list: typeof trees,
-    place: (t: (typeof trees)[number]) => { pos: V3; quat: THREE.Quaternion; scale: number },
-  ): Float32Array => {
-    const out = new Float32Array(list.length * 16);
-    const m = new THREE.Matrix4();
-    list.forEach((t, i) => {
-      const { pos, quat, scale } = place(t);
-      m.compose(pos, quat, new THREE.Vector3(scale, scale, scale));
-      m.toArray(out, i * 16);
-    });
-    return out;
+  const localGround = (x: number, z: number): number => heightOf({ x: anchor.x + x, y: anchor.y - z });
+  const nearBuildingBox = (x: number, z: number, pad: number): boolean => {
+    for (const b of data.buildings) {
+      const wx = anchor.x + x, wy = anchor.y - z;
+      if (wx > b.minX - pad && wx < b.maxX + pad && wy > b.minY - pad && wy < b.maxY + pad) return true;
+    }
+    return false;
   };
-  if (trees.length) {
-    const matrices = collectMatrices(trees, (t) => {
-      const lp = L(t.world);
-      const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, hash01(t.id * 7.1) * Math.PI * 2, 0));
-      return { pos: new THREE.Vector3(lp.x, lp.y - 0.1, lp.z), quat: q, scale: 0.8 + hash01(t.id * 1.3) * 0.9 };
+
+  const treeItems: { pos: V3; yaw: number; scale: number; tint: [number, number, number] }[] = [];
+  for (const t of byKind('tree')) {
+    if (hash01(t.id) >= treeDensity) continue;
+    const lp = L(t.world);
+    treeItems.push({
+      pos: new THREE.Vector3(lp.x, lp.y - 0.1, lp.z),
+      yaw: hash01(t.id * 7.1) * Math.PI * 2,
+      scale: 0.75 + hash01(t.id * 1.3) * 0.7,
+      tint: [0.55 + hash01(t.id * 3.1) * 0.28, 0.78 + hash01(t.id * 4.3) * 0.18, 0.42 + hash01(t.id * 5.7) * 0.22],
     });
-    instanced.push({ kind: 'tree', matrices, count: trees.length });
   }
-  const lamps = byKind('lamp');
-  if (lamps.length) {
-    const matrices = collectMatrices(lamps, (t) => {
-      const lp = L(t.world);
-      const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, hash01(t.id * 3.3) * Math.PI * 2, 0));
-      return { pos: new THREE.Vector3(lp.x, lp.y - 0.05, lp.z), quat: q, scale: 1 };
+  // Boulevard trees: every ~15 m along both sides of ordinary streets, so a
+  // street reads as a street even where OSM has no tree nodes.
+  if (treeDensity > 0.2) {
+    const stepIdx = 4; // ~16 m at the 4 m road sampling
+    for (const { road, samples } of roadCurves) {
+      if (road.roadClass === 'motorway' || road.roadClass === 'trunk' || road.roadClass === 'service') continue;
+      const half = road.widthM / 2;
+      for (let i = 2; i < samples.length - 2; i += stepIdx) {
+        if (!roadSegmentOwnedByCell(data.cellX, data.cellY, anchor, samples[i], samples[i + 1])) continue;
+        const f = frameAt(samples, i);
+        if (nearJunction(f.p)) continue;
+        for (const side of [-1, 1]) {
+          const seed = Math.abs(Math.sin(f.p.x * 12.1 + f.p.z * 7.3 + side * 3.1));
+          if (seed > 0.82) continue;
+          const off = side * (half + 2.6);
+          const x = f.p.x + f.nx * off;
+          const z = f.p.z + f.nz * off;
+          if (nearBuildingBox(x, z, 1.2)) continue;
+          const y = localGround(x, z);
+          treeItems.push({
+            pos: new THREE.Vector3(x, y - 0.1, z),
+            yaw: seed * Math.PI * 2,
+            scale: 0.7 + seed * 0.4,
+            tint: [0.52 + seed * 0.3, 0.75 + seed * 0.2, 0.4 + seed * 0.26],
+          });
+        }
+        if (treeItems.length > 260) break;
+      }
+      if (treeItems.length > 260) break;
+    }
+  }
+  if (treeItems.length) {
+    const matrices = new Float32Array(treeItems.length * 16);
+    const colors = new Float32Array(treeItems.length * 3);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const up = new THREE.Vector3(0, 1, 0);
+    treeItems.forEach((t, i) => {
+      q.setFromAxisAngle(up, t.yaw);
+      m.compose(t.pos, q, new THREE.Vector3(t.scale, t.scale, t.scale));
+      m.toArray(matrices, i * 16);
+      colors[i * 3] = t.tint[0];
+      colors[i * 3 + 1] = t.tint[1];
+      colors[i * 3 + 2] = t.tint[2];
     });
-    instanced.push({ kind: 'lamp', matrices, count: lamps.length });
+    instanced.push({ kind: 'tree', matrices, count: treeItems.length, colors });
+  }
+
+  const lamps = byKind('lamp');
+  {
+    // Procedural street lighting: OSM rarely maps lamps, so place them along
+    // the kerb every ~28 m so night streets have light pools.
+    const lampItems: { pos: V3; yaw: number }[] = lamps.map((t) => {
+      const lp = L(t.world);
+      return { pos: new THREE.Vector3(lp.x, lp.y - 0.05, lp.z), yaw: hash01(t.id * 3.3) * Math.PI * 2 };
+    });
+    for (const { road, samples } of roadCurves) {
+      if (road.roadClass === 'motorway' || road.roadClass === 'trunk') continue;
+      const half = road.widthM / 2;
+      const stepIdx = 7; // ~28 m
+      for (let i = 3; i < samples.length - 3; i += stepIdx) {
+        if (!roadSegmentOwnedByCell(data.cellX, data.cellY, anchor, samples[i], samples[i + 1])) continue;
+        const f = frameAt(samples, i);
+        if (nearJunction(f.p)) continue;
+        const side = i % 2 === 0 ? 1 : -1;
+        const off = side * (half + 1.15);
+        const x = f.p.x + f.nx * off;
+        const z = f.p.z + f.nz * off;
+        if (nearBuildingBox(x, z, 0.7)) continue;
+        const y = localGround(x, z);
+        lampItems.push({
+          pos: new THREE.Vector3(x, y - 0.05, z),
+          yaw: Math.atan2(side * f.nz, -side * f.nx),
+        });
+        if (lampItems.length > 26) break;
+      }
+      if (lampItems.length > 26) break;
+    }
+    if (lampItems.length) {
+      const matrices = new Float32Array(lampItems.length * 16);
+      const m = new THREE.Matrix4();
+      const up = new THREE.Vector3(0, 1, 0);
+      lampItems.forEach((l, i) => {
+        const q = new THREE.Quaternion().setFromAxisAngle(up, l.yaw);
+        m.compose(l.pos, q, new THREE.Vector3(1, 1, 1));
+        m.toArray(matrices, i * 16);
+      });
+      instanced.push({ kind: 'lamp', matrices, count: lampItems.length });
+    }
   }
   const signals = byKind('signal');
   if (signals.length) {
-    const matrices = collectMatrices(signals, (t) => {
+    const matrices = new Float32Array(signals.length * 16);
+    const m = new THREE.Matrix4();
+    const up = new THREE.Vector3(0, 1, 0);
+    signals.forEach((t, i) => {
       const lp = L(t.world);
-      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), hash01(t.id) * Math.PI * 2);
-      return { pos: new THREE.Vector3(lp.x, lp.y - 0.05, lp.z), quat: q, scale: 1 };
+      const q = new THREE.Quaternion().setFromAxisAngle(up, hash01(t.id) * Math.PI * 2);
+      m.compose(new THREE.Vector3(lp.x, lp.y - 0.05, lp.z), q, new THREE.Vector3(1, 1, 1));
+      m.toArray(matrices, i * 16);
     });
     instanced.push({ kind: 'signal', matrices, count: signals.length });
   }
 
+  // Parked cars along the kerb: static, instanced, tinted per car.
+  {
+    const parked: { pos: V3; yaw: number; tint: [number, number, number] }[] = [];
+    const palette: [number, number, number][] = [
+      [0.72, 0.74, 0.78], [0.16, 0.2, 0.25], [0.55, 0.12, 0.14],
+      [0.12, 0.28, 0.45], [0.9, 0.9, 0.88], [0.3, 0.42, 0.3],
+      [0.75, 0.55, 0.2], [0.35, 0.3, 0.5], [0.28, 0.3, 0.32],
+    ];
+    for (const { road, samples } of roadCurves) {
+      if (road.roadClass === 'motorway' || road.roadClass === 'trunk') continue;
+      const half = road.widthM / 2;
+      const stepIdx = 3; // ~12 m
+      for (let i = 2; i < samples.length - 3; i += stepIdx) {
+        if (!roadSegmentOwnedByCell(data.cellX, data.cellY, anchor, samples[i], samples[i + 1])) continue;
+        const f = frameAt(samples, i);
+        if (nearJunction(f.p)) continue;
+        const seed = hash01(f.p.x * 7.7 + f.p.z * 13.3);
+        if (seed > 0.3) continue; // ~30% of kerb slots occupied
+        const side = road.oneway ? 1 : (seed < 0.15 ? -1 : 1);
+        const off = side * (half - 1.15);
+        const x = f.p.x + f.nx * off;
+        const z = f.p.z + f.nz * off;
+        if (nearBuildingBox(x, z, 0.6)) continue;
+        const y = localGround(x, z);
+        const yaw = Math.atan2(side > 0 ? f.tx : -f.tx, side > 0 ? f.tz : -f.tz);
+        const col = palette[Math.floor(seed * 1000) % palette.length];
+        parked.push({ pos: new THREE.Vector3(x, y, z), yaw, tint: col });
+        if (parked.length >= 26) break;
+      }
+      if (parked.length >= 26) break;
+    }
+    if (parked.length) {
+      const matrices = new Float32Array(parked.length * 16);
+      const colors = new Float32Array(parked.length * 3);
+      const m = new THREE.Matrix4();
+      const q = new THREE.Quaternion();
+      const up = new THREE.Vector3(0, 1, 0);
+      parked.forEach((p, i) => {
+        q.setFromAxisAngle(up, p.yaw);
+        m.compose(p.pos, q, new THREE.Vector3(1, 1, 1));
+        m.toArray(matrices, i * 16);
+        colors[i * 3] = p.tint[0];
+        colors[i * 3 + 1] = p.tint[1];
+        colors[i * 3 + 2] = p.tint[2];
+      });
+      instanced.push({ kind: 'parked', matrices, count: parked.length, colors });
+    }
+  }
+
+  // ---- surface + lot buckets
+  const surfacesOut: ChunkGeometry['surfaces'] = [];
+  for (const [kind, acc] of surfaceAccs) {
+    if (!acc.empty) surfacesOut.push({ kind, arrays: acc.toArrays(true) });
+  }
+  pushBucket('lot', lotAcc);
+  pushBucket('storefront', storefrontAcc);
+
   if (!ground) throw new Error('ground patch missing');
-  return { ground, buckets, facades, roofProps, instanced };
+  return { ground, buckets, surfaces: surfacesOut, facades, roofProps, instanced };
 }
 
 /** Instanced geometry definitions shared by worker matrices + main factory. */
-export function makeInstancedGeometry(kind: 'tree-trunk' | 'tree-canopy' | 'lamp' | 'signal'): THREE.BufferGeometry {
+export function makeInstancedGeometry(
+  kind: 'tree-trunk' | 'tree-canopy' | 'lamp' | 'lamp-glow' | 'lamp-pool' | 'signal' | 'car-body' | 'car-glass' | 'car-wheels',
+): THREE.BufferGeometry {
   if (kind === 'tree-trunk') {
-    const g = new THREE.CylinderGeometry(0.07, 0.13, 1.8, 5);
-    g.translate(0, 0.9, 0);
+    const g = new THREE.CylinderGeometry(0.09, 0.16, 2.2, 5);
+    g.translate(0, 1.1, 0);
     return g;
   }
   if (kind === 'tree-canopy') {
-    const g = new THREE.IcosahedronGeometry(1.6, 1);
-    g.scale(1, 1.25, 1);
-    g.translate(0, 2.9, 0);
-    return g;
+    // Three overlapping blobs read as a real crown instead of a lollipop.
+    const parts: THREE.BufferGeometry[] = [];
+    const blob = (r: number, detail: number, x: number, y: number, z: number) => {
+      const g = new THREE.IcosahedronGeometry(r, detail);
+      g.translate(x, y, z);
+      parts.push(g);
+    };
+    blob(1.75, 1, 0, 3.1, 0);
+    blob(1.25, 0, 1.05, 2.7, 0.45);
+    blob(1.15, 0, -0.9, 2.9, -0.55);
+    blob(0.95, 0, 0.2, 3.9, 0.35);
+    return mergeGeometries(parts)!;
   }
   if (kind === 'lamp') {
     const pole = new THREE.CylinderGeometry(0.05, 0.08, 5.2, 6);
@@ -591,10 +1001,53 @@ export function makeInstancedGeometry(kind: 'tree-trunk' | 'tree-canopy' | 'lamp
     head.translate(1.2, 5.02, 0);
     return mergeGeometries([pole, arm, head])!;
   }
-  const pole = new THREE.CylinderGeometry(0.05, 0.07, 3.4, 6);
-  pole.translate(0, 1.7, 0);
-  const box = new THREE.BoxGeometry(0.32, 0.9, 0.22);
-  box.translate(0, 3.1, 0);
-  return mergeGeometries([pole, box])!;
+  if (kind === 'lamp-glow') {
+    const g = new THREE.SphereGeometry(0.55, 8, 6);
+    g.translate(1.2, 4.95, 0);
+    return g;
+  }
+  if (kind === 'lamp-pool') {
+    const g = new THREE.PlaneGeometry(13, 13);
+    g.rotateX(-Math.PI / 2);
+    g.translate(1.2, 0.07, 0);
+    return g;
+  }
+  if (kind === 'signal') {
+    const pole = new THREE.CylinderGeometry(0.05, 0.07, 3.4, 6);
+    pole.translate(0, 1.7, 0);
+    const box = new THREE.BoxGeometry(0.32, 0.9, 0.22);
+    box.translate(0, 3.1, 0);
+    return mergeGeometries([pole, box])!;
+  }
+  if (kind === 'car-body') {
+    const lower = new THREE.BoxGeometry(1.78, 0.56, 4.35);
+    lower.translate(0, 0.42, 0);
+    const bonnet = new THREE.BoxGeometry(1.68, 0.26, 1.5);
+    bonnet.translate(0, 0.78, 1.32);
+    const boot = new THREE.BoxGeometry(1.68, 0.24, 1.25);
+    boot.translate(0, 0.78, -1.45);
+    return mergeGeometries([lower, bonnet, boot])!;
+  }
+  if (kind === 'car-glass') {
+    const cabin = new THREE.BoxGeometry(1.58, 0.52, 2.15);
+    cabin.translate(0, 1.02, -0.15);
+    return cabin;
+  }
+  const wheel = () => {
+    const g = new THREE.CylinderGeometry(0.31, 0.31, 0.22, 8);
+    g.rotateZ(Math.PI / 2);
+    return g;
+  };
+  const ws = [
+    [0.82, 1.35], [-0.82, 1.35], [0.82, -1.35], [-0.82, -1.35],
+  ].map(([x, z]) => {
+    const g = wheel();
+    g.translate(x, 0.31, z);
+    return g;
+  });
+  return mergeGeometries(ws)!;
 }
+
+
+
 

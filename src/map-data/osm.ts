@@ -34,6 +34,28 @@ export interface BuildingData {
   maxX: number;
   minY: number;
   maxY: number;
+  /** OSM building:colour (hex or CSS colour name), when the tile carries one. */
+  colour?: string | null;
+}
+
+/** Ground surface class drawn on top of the base terrain. */
+export type SurfaceKind =
+  | 'grass'
+  | 'wood'
+  | 'park'
+  | 'sand'
+  | 'rock'
+  | 'farmland'
+  | 'pavement'
+  | 'parking'
+  | 'railway'
+  | 'water';
+
+/** A landcover / landuse / water / ped-area polygon (ground metres). */
+export interface GroundPoly {
+  id: number;
+  kind: SurfaceKind;
+  ring: GroundPoint[];
 }
 
 export type PointKind = 'tree' | 'lamp' | 'signal';
@@ -60,6 +82,8 @@ export interface ChunkData {
   parkPolys?: GroundPoint[][];
   points: PointFeature[];
   places: PlaceLabel[];
+  /** Ground surfaces (parks, water, plazas, parking…) drawn over the base terrain. */
+  surfaces?: GroundPoly[];
   /** GeoFrame epoch this cell was assembled in; stale epochs are discarded. */
   frameEpoch: number;
 }

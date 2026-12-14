@@ -35,7 +35,7 @@ interface LabelStyle {
 
 const STYLES: Record<LabelKind, LabelStyle> = {
   street: {
-    spriteHeight: 2.2,
+    spriteHeight: 1.8,
     aboveGround: 5.5,
     maxWidth: 15,
     bg: 'rgba(12, 16, 22, 0.86)',
@@ -57,14 +57,14 @@ const STYLES: Record<LabelKind, LabelStyle> = {
     padX: 56,
   },
   poi: {
-    spriteHeight: 2.6,
-    aboveGround: 9,
-    maxWidth: 24,
-    bg: 'rgba(133, 77, 10, 0.92)',
-    border: 'rgba(252, 211, 77, 0.90)',
-    fg: '#fffbeb',
+    spriteHeight: 1.55,
+    aboveGround: 11,
+    maxWidth: 14,
+    bg: 'rgba(28, 32, 38, 0.82)',
+    border: 'rgba(255, 255, 255, 0.3)',
+    fg: '#f3f2ee',
     fontSize: 104,
-    fontWeight: 700,
+    fontWeight: 600,
     padX: 44,
   },
 };
@@ -76,7 +76,7 @@ const PLACE_RADIUS_M = 400;
 const POI_RADIUS_M = 130;
 const MAX_ROADS = 3;
 const MAX_PLACES = 2;
-const MAX_POIS = 2;
+const MAX_POIS = 1;
 const MAX_LABELS = 7;
 const MAX_NAME_CHARS = 34;
 

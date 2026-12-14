@@ -1246,6 +1246,7 @@ if (DEBUG_SURFACE) (window as unknown as { __mapDrive: MapDriveDebug }).__mapDri
     roadHitY: (() => { const p = carModel.group.position; const h = world.roadHeightAt(p.x, p.z, p.y + 60); return h === null ? null : Math.round(h * 100) / 100; })(),
     roadLayers: (() => { const p = carModel.group.position; return world.roadHeightsAt(p.x, p.z, p.y + 60).length; })(),
     roadSegs: store.allRoadSegments().length,
+    buildings: store.allBuildings().length,
     nearestRoadM: (() => { const n = store.nearestRoad(physics.world); return n ? Math.round(n.dist * 10) / 10 : null; })(),
     bootSnapped,
     bootSnapGround,
